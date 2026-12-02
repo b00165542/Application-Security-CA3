@@ -1,10 +1,18 @@
 """Pydantic models used to validate all user input and serialise API output."""
 
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
+from fastapi import Path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 USERNAME_PATTERN = r"^[A-Za-z0-9_.-]+$"
+
+# Largest value a database INTEGER primary key can hold (signed 64-bit, SQLite and others).
+# Python ints are unbounded, so a bigger id makes the DB driver raise OverflowError (a 500).
+MAX_DB_ID = 2**63 - 1
+
+# Use for every integer id in a URL path: out-of-range or non-integer values get a 422.
+IdPath = Annotated[int, Path(gt=0, le=MAX_DB_ID)]
 
 RoleLiteral = Literal["loyalty", "staff", "admin"]
 ProductTypeLiteral = Literal["coffee", "chocolate"]
@@ -121,12 +129,12 @@ class ProductOut(ProductBase):
 # Cart / checkout
 # --------------------------------------------------------------------------- #
 class CartItemAdd(BaseModel):
-    product_id: int = Field(gt=0)
+    product_id: int = Field(gt=0, le=MAX_DB_ID)
     quantity: int = Field(default=1, ge=1, le=99)
 
 
 class CartItemUpdate(BaseModel):
-    product_id: int = Field(gt=0)
+    product_id: int = Field(gt=0, le=MAX_DB_ID)
     # 0 removes the item from the cart.
     quantity: int = Field(ge=0, le=99)
 

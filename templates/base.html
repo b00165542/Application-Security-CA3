@@ -24,6 +24,7 @@
                 {% endif %}
                 <span class="nav-user">{{ current_user.username }} <small>({{ current_user.role }})</small></span>
                 <form method="post" action="/auth/logout" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="link-button">Logout</button>
                 </form>
             {% else %}

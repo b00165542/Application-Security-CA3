@@ -6,6 +6,8 @@ from typing import Any, Optional
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
+from csrf import get_csrf_token
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 IMAGES_DIR = STATIC_DIR / "images"
@@ -55,6 +57,8 @@ def render(
         "current_user": getattr(request.state, "current_user", None),
         "cart_count": cart_item_count(request),
         "flashes": pop_flashes(request),
+        # Put in every state-changing form: <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        "csrf_token": get_csrf_token(request),
     }
     if context:
         ctx.update(context)

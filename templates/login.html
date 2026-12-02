@@ -5,6 +5,7 @@
     <h1>Login</h1>
     <p class="muted">For loyalty members, staff and administrators. Guests can order without logging in.</p>
     <form method="post" action="/auth/login" class="stacked">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="next" value="{{ next or '' }}">
         <label>Username
             <input type="text" name="username" value="{{ username or '' }}" required maxlength="32" autocomplete="username" autofocus>

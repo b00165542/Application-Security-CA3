@@ -12,6 +12,7 @@
         <p>{{ product.description }}</p>
         <p class="price big">{{ product.price | eur }}</p>
         <form method="post" action="/cart/add" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="product_id" value="{{ product.id }}">
             <input type="hidden" name="next" value="/cart">
             <label>Quantity

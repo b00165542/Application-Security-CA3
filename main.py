@@ -24,6 +24,7 @@ from models import DiscountRule, Product, User, UserRole
 from routers import admin, auth as auth_router, cart, orders, products
 from routers.cart import LOYALTY_DISCOUNT_RULE_ID
 from schemas import UserCreate, format_validation_errors
+from security_headers import SecurityHeadersMiddleware
 from templating import IMAGES_DIR, STATIC_DIR, flash, render
 
 logger = logging.getLogger("coffee_shop")
@@ -150,7 +151,13 @@ async def lifespan(app: FastAPI):
 # --------------------------------------------------------------------------- #
 # App setup
 # --------------------------------------------------------------------------- #
-app = FastAPI(title="Bean & Cocoa Coffee Shop", version="0.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="Bean & Cocoa Coffee Shop",
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+)
 
 app.add_middleware(
     SessionMiddleware,
@@ -168,7 +175,6 @@ app.include_router(products.router)
 app.include_router(cart.router)
 app.include_router(orders.router)
 app.include_router(admin.router)
-
 
 # --------------------------------------------------------------------------- #
 # Error handling
@@ -238,6 +244,11 @@ def home(
 @app.get("/health", include_in_schema=False)
 def health():
     return {"status": "ok"}
+
+
+# Wrap the complete FastAPI stack so headers also cover static files and generated
+# error responses, including unhandled 500 responses.
+app = SecurityHeadersMiddleware(app)
 
 
 if __name__ == "__main__":

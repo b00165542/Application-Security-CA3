@@ -1,11 +1,14 @@
 """Product catalogue (public) and product management (admin) routes."""
 
 import uuid
+import warnings
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
+from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,11 +25,21 @@ router = APIRouter(prefix="/products", tags=["products"])
 require_admin = require_roles(UserRole.ADMIN.value)
 
 ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+EXTENSION_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".gif": "GIF",
+    ".webp": "WEBP",
+}
+FORMAT_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "GIF": ".gif", "WEBP": ".webp"}
 MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
 class ImageUploadError(ValueError):
-    pass
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _has_file(upload: Optional[UploadFile]) -> bool:
@@ -35,20 +48,56 @@ def _has_file(upload: Optional[UploadFile]) -> bool:
 
 async def save_product_image(upload: UploadFile) -> str:
     """Save an uploaded image to ./static/images and return its path relative to /static."""
-    extension = Path(upload.filename or "").suffix.lower()
-    if extension not in ALLOWED_IMAGE_EXTENSIONS:
-        allowed = ", ".join(sorted(ALLOWED_IMAGE_EXTENSIONS))
-        raise ImageUploadError(f"Unsupported image type. Allowed: {allowed}")
-
-    content = await upload.read(MAX_IMAGE_SIZE_BYTES + 1)
-    await upload.close()
+    try:
+        content = await upload.read(MAX_IMAGE_SIZE_BYTES + 1)
+    finally:
+        await upload.close()
     if not content:
         raise ImageUploadError("The uploaded image is empty.")
     if len(content) > MAX_IMAGE_SIZE_BYTES:
-        raise ImageUploadError("The image is too large (maximum 5 MB).")
+        raise ImageUploadError("The image is too large (maximum 5 MB).", status_code=413)
+
+    supplied_name = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if supplied_name.count(".") != 1 or supplied_name.startswith("."):
+        raise ImageUploadError("Use a filename with exactly one allowed image extension.", status_code=415)
+    extension = Path(supplied_name).suffix.lower()
+    if extension not in ALLOWED_IMAGE_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_IMAGE_EXTENSIONS))
+        raise ImageUploadError(f"Unsupported image type. Allowed extensions: {allowed}", status_code=415)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(content)) as probe:
+                detected_format = probe.format
+                probe.verify()
+
+            if detected_format not in FORMAT_EXTENSIONS:
+                raise ImageUploadError("The uploaded file is not a supported image.", status_code=415)
+            if EXTENSION_FORMATS[extension] != detected_format:
+                raise ImageUploadError("The file extension does not match its image content.", status_code=415)
+
+            with Image.open(BytesIO(content)) as image:
+                image.load()
+                mode = "RGB" if detected_format == "JPEG" else "RGBA"
+                clean_image = Image.frombytes(mode, image.size, image.convert(mode).tobytes())
+                output = BytesIO()
+                clean_image.save(output, format=detected_format)
+                content = output.getvalue()
+    except ImageUploadError:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise ImageUploadError("The uploaded file is not a valid supported image.", status_code=415) from exc
 
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"{uuid.uuid4().hex}{extension}"
+    filename = f"{uuid.uuid4().hex}{FORMAT_EXTENSIONS[detected_format]}"
     (IMAGES_DIR / filename).write_bytes(content)
     return f"images/{filename}"
 
@@ -137,7 +186,7 @@ async def create_product(
                 request,
                 "product_form.html",
                 {"product": None, "form": form_values, "errors": [str(exc)]},
-                status_code=400,
+                status_code=exc.status_code,
             )
 
     product = Product(**data.model_dump(), image_path=image_path)
@@ -222,7 +271,7 @@ async def update_product(
                 request,
                 "product_form.html",
                 {"product": product, "form": form_values, "errors": [str(exc)]},
-                status_code=400,
+                status_code=exc.status_code,
             )
 
     for field, value in data.model_dump().items():
@@ -259,8 +308,7 @@ async def upload_product_image(
     try:
         new_image = await save_product_image(image)
     except ImageUploadError as exc:
-        flash(request, str(exc), "error")
-        return RedirectResponse("/admin", status_code=303)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     old_image = product.image_path
     product.image_path = new_image

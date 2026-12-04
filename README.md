@@ -2,8 +2,7 @@
 
 A server-rendered coffee shop web application built with **FastAPI**, **SQLAlchemy/SQLite** and **Jinja2**.
 This is the **baseline (v0)** for a Secure Software Development Life Cycle (S-SDLC) project. It is fully
-functional but **intentionally has no advanced security hardening** (no rate limiting, CSP, CSRF tokens, etc.).
-That hardening is added in a later phase.
+functional, with browser security headers applied centrally to application, static-file and error responses.
 
 ## Architecture
 
@@ -193,12 +192,22 @@ Set `SEED_DEMO_DATA=false` before using the app anywhere other than your own mac
 | `/orders/dashboard` | Fulfilment dashboard (staff/admin) |
 | `/admin` | Admin dashboard |
 | `/products/api` | Menu as JSON |
-| `/docs` | Auto-generated OpenAPI docs |
+| `/openapi.json` | OpenAPI schema (the CDN-backed `/docs` and `/redoc` UIs are disabled) |
 
 ### Resetting the application
 
 Stop the server, delete `coffee_shop.db` (and any uploaded files in `static/images/` except the
 `placeholder-*.svg` files), then start it again.
+
+### Browser security headers
+
+Every HTTP response receives a Content Security Policy (`default-src 'self'`, `script-src 'self'`,
+`style-src 'self'`, `frame-ancestors 'none'` and related restrictions), `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and a referrer policy. Static files under `/static/images/`
+instead receive `default-src 'none'; sandbox`, so they cannot execute as active pages if navigated to
+directly. The checkout and admin interactions use same-origin external JavaScript; no inline scripts,
+event handlers or styles are allowed. The CDN-backed interactive API documentation UIs are disabled,
+while the OpenAPI JSON document remains available.
 
 ## Known limitations of the v0 baseline
 
@@ -206,8 +215,9 @@ These are left out on purpose and are the starting point for the security phase 
 
 - No CSRF protection on forms
 - No rate limiting or account lockout on login
-- No security headers (CSP, HSTS, X-Frame-Options, …)
+- No HSTS; the app is intended to run locally over HTTP, so HSTS is not enabled here
 - The session cookie is not marked `Secure` (the app runs over plain HTTP locally)
 - Uploaded images are checked by file extension and size only, not by content
+- The interactive `/docs` and `/redoc` pages are disabled to avoid allowing CDN scripts or inline scripts in the app's CSP; `/openapi.json` remains available
 - No audit logging
 - Payment is simulated

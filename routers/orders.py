@@ -19,7 +19,7 @@ from models import (
     User,
     UserRole,
 )
-from schemas import OrderStatusUpdate, format_validation_errors
+from schemas import IdPath, OrderStatusUpdate, format_validation_errors
 from templating import flash, render, safe_redirect_target
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -68,7 +68,7 @@ def fulfilment_dashboard(
 @router.get("/{order_id}")
 def order_detail(
     request: Request,
-    order_id: int,
+    order_id: IdPath,
     db: Session = Depends(get_db),
     user: User = Depends(require_login),
 ):
@@ -84,7 +84,7 @@ def order_detail(
 @router.post("/{order_id}/status")
 def update_order_status(
     request: Request,
-    order_id: int,
+    order_id: IdPath,
     status: str = Form(""),
     next: str = Form("/orders/dashboard"),
     db: Session = Depends(get_db),

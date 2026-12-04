@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from auth import get_current_user, require_roles
 from database import get_db
 from models import OrderItem, Product, User, UserRole
-from schemas import ProductCreate, ProductOut, ProductUpdate, format_validation_errors
+from schemas import IdPath, ProductCreate, ProductOut, ProductUpdate, format_validation_errors
 from templating import IMAGES_DIR, flash, render
 
 router = APIRouter(prefix="/products", tags=["products"])
@@ -209,7 +209,7 @@ async def create_product(
 @router.get("/{product_id}")
 def product_detail(
     request: Request,
-    product_id: int,
+    product_id: IdPath,
     db: Session = Depends(get_db),
     _: Optional[User] = Depends(get_current_user),
 ):
@@ -223,7 +223,7 @@ def product_detail(
 @router.get("/{product_id}/edit")
 def edit_product_page(
     request: Request,
-    product_id: int,
+    product_id: IdPath,
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):
@@ -240,7 +240,7 @@ def edit_product_page(
 @router.post("/{product_id}/edit")
 async def update_product(
     request: Request,
-    product_id: int,
+    product_id: IdPath,
     name: str = Form(""),
     type: str = Form(""),
     price: str = Form(""),
@@ -296,7 +296,7 @@ async def update_product(
 @router.post("/{product_id}/image")
 async def upload_product_image(
     request: Request,
-    product_id: int,
+    product_id: IdPath,
     image: UploadFile = File(...),
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
@@ -328,7 +328,7 @@ async def upload_product_image(
 @router.post("/{product_id}/delete")
 def delete_product(
     request: Request,
-    product_id: int,
+    product_id: IdPath,
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
 ):

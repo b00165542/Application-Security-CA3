@@ -5,6 +5,7 @@
     <h1>Join the loyalty programme</h1>
     <p class="muted">Members can view their order history and get a discount on larger orders.</p>
     <form method="post" action="/auth/register" class="stacked">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label>Username
             <input type="text" name="username" value="{{ username or '' }}" required minlength="3" maxlength="32"
                    pattern="[A-Za-z0-9_.\-]+" title="Letters, numbers, dots, dashes and underscores" autocomplete="username">

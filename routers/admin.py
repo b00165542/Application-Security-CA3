@@ -14,7 +14,7 @@ from auth import hash_password, require_roles
 from database import get_db
 from models import ACTIVE_ORDER_STATUSES, ROLE_VALUES, DiscountRule, Order, Product, User, UserRole
 from routers.cart import LOYALTY_DISCOUNT_RULE_ID
-from schemas import AdminUserCreate, DiscountRuleUpdate, UserRoleUpdate, format_validation_errors
+from schemas import AdminUserCreate, DiscountRuleUpdate, IdPath, UserRoleUpdate, format_validation_errors
 from templating import flash, render
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -85,7 +85,7 @@ def create_user(
 @router.post("/users/{user_id}/role")
 def change_user_role(
     request: Request,
-    user_id: int,
+    user_id: IdPath,
     role: str = Form(""),
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
@@ -122,7 +122,7 @@ def change_user_role(
 @router.post("/users/{user_id}/delete")
 def delete_user(
     request: Request,
-    user_id: int,
+    user_id: IdPath,
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ):

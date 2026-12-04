@@ -19,6 +19,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import models  # noqa: F401  (registers models on Base.metadata)
 from auth import NotAuthenticatedError, PermissionDeniedError, get_current_user, hash_password
+from csrf import verify_csrf_token
 from database import Base, SessionLocal, engine, get_db
 from models import DiscountRule, Product, User, UserRole
 from routers import admin, auth as auth_router, cart, orders, products
@@ -151,10 +152,13 @@ async def lifespan(app: FastAPI):
 # --------------------------------------------------------------------------- #
 # App setup
 # --------------------------------------------------------------------------- #
+# verify_csrf_token runs before every route (and before the route's own auth dependencies),
+# so any POST/PUT/PATCH/DELETE without this session's CSRF token is rejected with a 403.
 app = FastAPI(
     title="Bean & Cocoa Coffee Shop",
     version="0.1.0",
     lifespan=lifespan,
+    dependencies=[Depends(verify_csrf_token)],
     docs_url=None,
     redoc_url=None,
 )
@@ -208,6 +212,24 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     if exc.status_code == 404 and message == "Not Found":
         message = "The page you are looking for does not exist."
     return render(request, "error.html", {"status_code": exc.status_code, "message": message}, exc.status_code)
+
+
+@app.exception_handler(OverflowError)
+async def overflow_handler(request: Request, exc: OverflowError):
+    """Safety net: a number too large for the database means no such record exists.
+
+    Ids are already range-checked (schemas.IdPath / MAX_DB_ID); this only stops a
+    missed case from turning into a 500 error.
+    """
+    logger.warning("Integer overflow on %s %s: %s", request.method, request.url.path, exc)
+    if _wants_json(request):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return render(
+        request,
+        "error.html",
+        {"status_code": 404, "message": "The page you are looking for does not exist."},
+        status_code=404,
+    )
 
 
 @app.exception_handler(RequestValidationError)

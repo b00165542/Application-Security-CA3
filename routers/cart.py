@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, selectinload
 from auth import get_current_user
 from database import get_db
 from models import DiscountRule, Order, OrderItem, OrderStatus, Product, User
-from schemas import CartItemAdd, CartItemUpdate, CheckoutForm, format_validation_errors
+from schemas import CartItemAdd, CartItemUpdate, CheckoutForm, IdPath, format_validation_errors
 from templating import flash, render, safe_redirect_target
 
 router = APIRouter(prefix="/cart", tags=["cart"])
@@ -202,7 +202,7 @@ def update_cart_item(
 
 
 @router.post("/remove/{product_id}")
-def remove_cart_item(request: Request, product_id: int):
+def remove_cart_item(request: Request, product_id: IdPath):
     cart = get_cart(request)
     if cart.pop(str(product_id), None) is not None:
         flash(request, "Item removed from cart.", "info")

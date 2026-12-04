@@ -14,6 +14,7 @@
 <section id="discount" class="card padded">
     <h2>Loyalty discount</h2>
     <form method="post" action="/admin/discount" class="inline-form wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label>Discount %
             <input type="number" name="percentage" step="0.01" min="0" max="100"
                    value="{{ '%g' % discount_rule.percentage if discount_rule else 20 }}" required>
@@ -47,6 +48,7 @@
                 <td>{{ product.price | eur }}</td>
                 <td>
                     <form method="post" action="/products/{{ product.id }}/image" enctype="multipart/form-data" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <input type="file" name="image" accept=".png,.jpg,.jpeg,.gif,.webp" required>
                         <button type="submit" class="btn btn-small btn-secondary">Upload</button>
                     </form>
@@ -55,6 +57,7 @@
                     <a class="btn btn-small btn-secondary" href="/products/{{ product.id }}/edit">Edit</a>
                     <form method="post" action="/products/{{ product.id }}/delete" class="inline"
                           data-confirm="Delete this product?">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <button type="submit" class="btn btn-small btn-danger">Delete</button>
                     </form>
                 </td>
@@ -79,6 +82,7 @@
                 <td>{{ user.created_at | dt }}</td>
                 <td>
                     <form method="post" action="/admin/users/{{ user.id }}/role" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <select name="role" aria-label="Role">
                             {% for r in roles %}
                                 <option value="{{ r }}" {% if r == user.role %}selected{% endif %}>{{ r }}</option>
@@ -91,6 +95,7 @@
                     {% if user.id != current_user.id %}
                         <form method="post" action="/admin/users/{{ user.id }}/delete" class="inline"
                               data-confirm="Delete this user?">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-small btn-danger">Delete</button>
                         </form>
                     {% endif %}
@@ -102,6 +107,7 @@
 
     <h3>Create user</h3>
     <form method="post" action="/admin/users" class="inline-form wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label>Username
             <input type="text" name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+">
         </label>

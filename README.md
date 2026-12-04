@@ -88,7 +88,7 @@ pip install -r requirements.txt
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `SECRET_KEY` | random on each start | Signs the session cookie. Set it to keep users logged in across restarts. |
+| `SECRET_KEY` | random on each start | Signs the session cookie. Set it to keep users logged in across restarts. If set, it must carry at least 128 bits (e.g. `secrets.token_urlsafe(32)`) and must not be a placeholder (ASVS 11.2.3). |
 | `DATABASE_URL` | `sqlite:///./coffee_shop.db` | Database location |
 | `ADMIN_USERNAME` | **required on first start** | Username of the first admin, created if no admin exists (3–32 chars: letters, digits, `_ . -`) |
 | `ADMIN_PASSWORD` | **required on first start** | Password of the first admin (8–72 chars) |
@@ -100,11 +100,15 @@ pip install -r requirements.txt
 
 There are no default accounts or passwords. All usernames and passwords follow the registration rules
 (username 3–32 chars: letters, digits, `_ . -`; password 8–72 chars), and each username must be unique.
-If a required value is missing, invalid, or clashes with another account, the app refuses to start and
-logs the reason, for example:
+If a required value is missing, invalid, still a placeholder from `.env.example` (such as
+`ADMIN_PASSWORD=ADMIN_PASSWORD`), or clashes with another account, the app refuses to start and logs the
+reason. A `SECRET_KEY` that is a placeholder, shorter than 128 bits, or highly repetitive is also refused.
+For example:
 
 ```
 CRITICAL:coffee_shop:Startup aborted: ADMIN_PASSWORD is not set. Set ADMIN_USERNAME and ADMIN_PASSWORD to create the first admin account (none exists yet), then restart the app.
+CRITICAL:coffee_shop:Startup aborted: ADMIN_USERNAME is still set to a placeholder value. Replace it in your .env (or environment) with a real value, then restart the app.
+CRITICAL:coffee_shop:Startup aborted: SECRET_KEY is too weak (about 56 bits; at least 128 required). Generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))"
 CRITICAL:coffee_shop:Startup aborted: DEMO_STAFF_USERNAME and DEMO_STAFF_PASSWORD are not set. Set DEMO_STAFF_USERNAME and DEMO_STAFF_PASSWORD to create the demo staff account, or set SEED_DEMO_DATA=false, then restart the app.
 ```
 
@@ -125,8 +129,8 @@ CRITICAL:coffee_shop:Startup aborted: DEMO_STAFF_USERNAME and DEMO_STAFF_PASSWOR
    ```
 
 2. Open `.env` and replace **every** placeholder value (`SECRET_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, ...)
-   with your own. Do not start the app with the placeholders left in: they are valid values, so they would
-   become the real usernames and passwords. To generate a `SECRET_KEY`:
+   with your own. The app refuses to start while any placeholder is left in. To generate a `SECRET_KEY`
+   (it must be at least 128 bits):
 
    ```bash
    python -c "import secrets; print(secrets.token_urlsafe(32))"

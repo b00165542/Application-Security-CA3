@@ -1,3 +1,4 @@
+import secrets
 """Jinja2 template setup plus helpers for flash messages and page rendering."""
 
 from pathlib import Path

@@ -38,6 +38,7 @@
             </p>
 
             <form method="post" action="/orders/{{ order.id }}/status" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="next" value="/orders/dashboard?view={{ view }}">
                 <select name="status" aria-label="Status">

@@ -164,7 +164,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                 form = await request.form()
                 token = str(form.get("csrf_token", ""))
             except Exception:
-                token = ""
+                token = ""  # nosec B105
             session_token = request.session.get("csrf_token", "")
             if not session_token or not secrets.compare_digest(session_token, token):
                 return JSONResponse({"detail": "Invalid or missing CSRF token"}, status_code=403)

@@ -16,6 +16,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from fastapi.responses import JSONResponse
 
 import models  # noqa: F401  (registers models on Base.metadata)
 from auth import NotAuthenticatedError, PermissionDeniedError, get_current_user, hash_password
@@ -154,6 +156,20 @@ async def lifespan(app: FastAPI):
 # --------------------------------------------------------------------------- #
 # verify_csrf_token runs before every route (and before the route's own auth dependencies),
 # so any POST/PUT/PATCH/DELETE without this session's CSRF token is rejected with a 403.
+
+class CSRFMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        if request.method in ("POST", "PUT", "DELETE"):
+            try:
+                form = await request.form()
+                token = str(form.get("csrf_token", ""))
+            except Exception:
+                token = ""  # nosec B105
+            session_token = request.session.get("csrf_token", "")
+            if not session_token or not secrets.compare_digest(session_token, token):
+                return JSONResponse({"detail": "Invalid or missing CSRF token"}, status_code=403)
+        return await call_next(request)
+
 app = FastAPI(
     title="Bean & Cocoa Coffee Shop",
     version="0.1.0",
@@ -173,6 +189,8 @@ app.add_middleware(
 )
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+app.add_middleware(CSRFMiddleware)
 
 app.include_router(auth_router.router)
 app.include_router(products.router)

@@ -26,6 +26,7 @@
 
     {% if current_user.role in ['staff', 'admin'] %}
         <form method="post" action="/orders/{{ order.id }}/status" class="inline-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="next" value="/orders/{{ order.id }}">
             <label>Update status

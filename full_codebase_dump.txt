@@ -1,0 +1,3842 @@
+
+
+========================================
+FILE: ./csrf.py
+========================================
+"""CSRF protection using the Synchronizer Token Pattern.
+
+Each session gets a random token, stored server-side in the signed session cookie.
+Every form that changes state sends it back in a hidden `csrf_token` field (or, for
+scripts, an `X-CSRF-Token` header). `verify_csrf_token` is registered as an app-wide
+dependency and rejects unsafe requests whose token is missing or wrong with a 403.
+
+A cross-site page cannot read the victim's token (same-origin policy), so it cannot
+build a request that passes the check, even though the browser sends the cookie.
+"""
+
+import secrets
+
+from fastapi import HTTPException, Request
+
+CSRF_SESSION_KEY = "_csrf_token"
+CSRF_FORM_FIELD = "csrf_token"
+CSRF_HEADER = "X-CSRF-Token"
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+
+
+def get_csrf_token(request: Request) -> str:
+    """Return this session's CSRF token, creating it on first use.
+
+    login_user() and logout_user() clear the session, so the token is rotated
+    whenever the user's privilege level changes.
+    """
+    token = request.session.get(CSRF_SESSION_KEY)
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        request.session[CSRF_SESSION_KEY] = token
+    return token
+
+
+async def verify_csrf_token(request: Request) -> None:
+    """App-wide dependency: require a valid CSRF token on POST, PUT, PATCH and DELETE."""
+    if request.method in SAFE_METHODS:
+        return
+
+    expected = request.session.get(CSRF_SESSION_KEY)
+    submitted = request.headers.get(CSRF_HEADER)
+    if not submitted:
+        content_type = request.headers.get("content-type", "")
+        if content_type.startswith(("application/x-www-form-urlencoded", "multipart/form-data")):
+            # FastAPI has already parsed and cached the form, so this does not re-read the body.
+            value = (await request.form()).get(CSRF_FORM_FIELD)
+            submitted = value if isinstance(value, str) else None
+
+    if (
+        not isinstance(expected, str)
+        or not expected
+        or not submitted
+        or not secrets.compare_digest(submitted.encode(), expected.encode())
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Your form has expired or could not be verified. Please reload the page and try again.",
+        )
+
+
+========================================
+FILE: ./models.py
+========================================
+"""SQLAlchemy ORM models."""
+
+import enum
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from database import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class UserRole(str, enum.Enum):
+    LOYALTY = "loyalty"
+    STAFF = "staff"
+    ADMIN = "admin"
+
+
+class ProductType(str, enum.Enum):
+    COFFEE = "coffee"
+    CHOCOLATE = "chocolate"
+
+
+class OrderStatus(str, enum.Enum):
+    PENDING = "pending"
+    PREPARING = "preparing"
+    READY = "ready"
+    DELIVERING = "delivering"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
+class OrderType(str, enum.Enum):
+    PICKUP = "pickup"
+    DELIVERY = "delivery"
+
+
+ROLE_VALUES = tuple(r.value for r in UserRole)
+PRODUCT_TYPE_VALUES = tuple(t.value for t in ProductType)
+ORDER_STATUS_VALUES = tuple(s.value for s in OrderStatus)
+ORDER_TYPE_VALUES = tuple(t.value for t in OrderType)
+ACTIVE_ORDER_STATUSES = (
+    OrderStatus.PENDING.value,
+    OrderStatus.PREPARING.value,
+    OrderStatus.READY.value,
+    OrderStatus.DELIVERING.value,
+)
+PAST_ORDER_STATUSES = (OrderStatus.COMPLETED.value, OrderStatus.CANCELLED.value)
+
+
+def _in_check(column: str, values: tuple[str, ...]) -> str:
+    quoted = ", ".join(f"'{v}'" for v in values)
+    return f"{column} IN ({quoted})"
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint(_in_check("role", ROLE_VALUES), name="ck_users_role"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default=UserRole.LOYALTY.value)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    orders: Mapped[list["Order"]] = relationship(back_populates="user")
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == UserRole.ADMIN.value
+
+    @property
+    def is_staff_or_admin(self) -> bool:
+        return self.role in (UserRole.STAFF.value, UserRole.ADMIN.value)
+
+
+class Product(Base):
+    __tablename__ = "products"
+    __table_args__ = (
+        CheckConstraint(_in_check("type", PRODUCT_TYPE_VALUES), name="ck_products_type"),
+        CheckConstraint("price > 0", name="ck_products_price_positive"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    type: Mapped[str] = mapped_column(String(20), nullable=False)
+    price: Mapped[float] = mapped_column(Float, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Path relative to the ./static directory, e.g. "images/abc123.png"
+    image_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    __table_args__ = (
+        CheckConstraint(_in_check("status", ORDER_STATUS_VALUES), name="ck_orders_status"),
+        CheckConstraint(_in_check("order_type", ORDER_TYPE_VALUES), name="ck_orders_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Nullable: guests check out without an account; kept if a user is deleted.
+    user_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    customer_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    subtotal: Mapped[float] = mapped_column(Float, nullable=False)
+    discount_applied: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    total_price: Mapped[float] = mapped_column(Float, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default=OrderStatus.PENDING.value)
+    order_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    delivery_address: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    delivery_instructions: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    user: Mapped[Optional[User]] = relationship(back_populates="orders")
+    items: Mapped[list["OrderItem"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan", order_by="OrderItem.id"
+    )
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in ACTIVE_ORDER_STATUSES
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    __table_args__ = (CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Nullable so historic orders survive product deletion.
+    product_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("products.id", ondelete="SET NULL"), nullable=True
+    )
+    # Snapshot of the product name at purchase time.
+    product_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[float] = mapped_column(Float, nullable=False)
+
+    order: Mapped[Order] = relationship(back_populates="items")
+    product: Mapped[Optional[Product]] = relationship()
+
+    @property
+    def line_total(self) -> float:
+        return round(self.unit_price * self.quantity, 2)
+
+
+class DiscountRule(Base):
+    """Global discount configuration, editable by admins.
+
+    The application uses a single row (id=1): the loyalty discount.
+    """
+
+    __tablename__ = "discount_rules"
+    __table_args__ = (
+        CheckConstraint("percentage >= 0 AND percentage <= 100", name="ck_discount_percentage"),
+        CheckConstraint("min_total >= 0", name="ck_discount_min_total"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    applies_to_role: Mapped[str] = mapped_column(String(20), nullable=False, default=UserRole.LOYALTY.value)
+    percentage: Mapped[float] = mapped_column(Float, nullable=False)
+    # Discount applies when the cart subtotal is strictly greater than this value.
+    min_total: Mapped[float] = mapped_column(Float, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+========================================
+FILE: ./main.py
+========================================
+"""Application entry point: FastAPI app, lifespan (DB creation + seeding) and root routes."""
+
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
+from typing import Optional
+from urllib.parse import urlencode
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.sessions import SessionMiddleware
+
+import models  # noqa: F401  (registers models on Base.metadata)
+from auth import NotAuthenticatedError, PermissionDeniedError, get_current_user, hash_password
+from csrf import verify_csrf_token
+from database import Base, SessionLocal, engine, get_db
+from models import DiscountRule, Product, User, UserRole
+from routers import admin, auth as auth_router, cart, orders, products
+from routers.cart import LOYALTY_DISCOUNT_RULE_ID
+from schemas import UserCreate, format_validation_errors
+from security_headers import SecurityHeadersMiddleware
+from templating import IMAGES_DIR, STATIC_DIR, flash, render
+
+logger = logging.getLogger("coffee_shop")
+logging.basicConfig(level=logging.INFO)
+
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_urlsafe(32)
+    logger.warning("SECRET_KEY not set - using a random key; sessions will reset on restart.")
+
+SEED_DEMO_DATA = os.getenv("SEED_DEMO_DATA", "true").lower() in ("1", "true", "yes")
+
+
+# --------------------------------------------------------------------------- #
+# Initial data
+# --------------------------------------------------------------------------- #
+DEMO_PRODUCTS = [
+    ("Espresso", "coffee", 2.50, "A rich, concentrated shot of our house blend."),
+    ("Americano", "coffee", 3.00, "Espresso topped with hot water for a smooth, long coffee."),
+    ("Cappuccino", "coffee", 3.80, "Espresso with steamed milk and a thick layer of foam."),
+    ("Flat White", "coffee", 3.90, "Double ristretto with velvety micro-foam milk."),
+    ("Caramel Latte", "coffee", 4.50, "Creamy latte with house-made caramel syrup."),
+    ("Classic Hot Chocolate", "chocolate", 3.50, "Belgian milk chocolate melted into steamed milk."),
+    ("Dark Hot Chocolate", "chocolate", 4.00, "70% dark chocolate for a deep, intense flavour."),
+    ("White Hot Chocolate", "chocolate", 4.20, "Sweet white chocolate topped with whipped cream."),
+]
+
+
+class ConfigurationError(RuntimeError):
+    """Raised at startup when required configuration is missing or invalid."""
+
+
+# Seeded accounts: env var prefix, role, and the hint shown when the variables are missing.
+# There are deliberately no default credentials: a missing or weak value stops startup
+# instead of creating an account with a guessable password.
+ADMIN_ACCOUNT = ("ADMIN", UserRole.ADMIN.value, "to create the first admin account (none exists yet)")
+DEMO_ACCOUNTS = [
+    ("DEMO_STAFF", UserRole.STAFF.value, "to create the demo staff account, or set SEED_DEMO_DATA=false"),
+    ("DEMO_LOYALTY", UserRole.LOYALTY.value, "to create the demo loyalty account, or set SEED_DEMO_DATA=false"),
+]
+
+
+def _credentials_from_env(prefix: str, reason: str) -> UserCreate:
+    """Read <prefix>_USERNAME / <prefix>_PASSWORD and validate them like a registration."""
+    user_var, pass_var = f"{prefix}_USERNAME", f"{prefix}_PASSWORD"
+    username = os.getenv(user_var, "").strip()
+    password = os.getenv(pass_var, "")
+
+    missing = [name for name, value in ((user_var, username), (pass_var, password)) if not value]
+    if missing:
+        raise ConfigurationError(
+            f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set. "
+            f"Set {user_var} and {pass_var} {reason}, then restart the app."
+        )
+
+    try:
+        return UserCreate(username=username, password=password)
+    except ValidationError as exc:
+        details = "; ".join(format_validation_errors(exc))
+        raise ConfigurationError(f"Invalid {user_var} / {pass_var}: {details}") from None
+
+
+def _ensure_seeded_user(db: Session, prefix: str, role: str, reason: str, *, must_be_new: bool) -> None:
+    """Create the account described by the env vars, refusing to clash with another role."""
+    creds = _credentials_from_env(prefix, reason)
+    existing = db.scalar(select(User).where(User.username == creds.username))
+    if existing is None:
+        db.add(User(username=creds.username, password_hash=hash_password(creds.password), role=role))
+        db.flush()  # make the new account visible to the clash checks for the next accounts
+        logger.info("Created %s account '%s'.", role, creds.username)
+    elif must_be_new or existing.role != role:
+        raise ConfigurationError(
+            f"{prefix}_USERNAME '{creds.username}' is already used by an existing {existing.role} account. "
+            f"Choose a different {prefix}_USERNAME."
+        )
+
+
+def seed_initial_data(db: Session) -> None:
+    """Create the discount rule, a first admin, and (optionally) demo data."""
+    if db.get(DiscountRule, LOYALTY_DISCOUNT_RULE_ID) is None:
+        db.add(
+            DiscountRule(
+                id=LOYALTY_DISCOUNT_RULE_ID,
+                name="Loyalty discount",
+                applies_to_role=UserRole.LOYALTY.value,
+                percentage=20.0,
+                min_total=20.0,
+                is_active=True,
+            )
+        )
+
+    has_admin = db.scalar(select(func.count(User.id)).where(User.role == UserRole.ADMIN.value))
+    if not has_admin:
+        prefix, role, reason = ADMIN_ACCOUNT
+        _ensure_seeded_user(db, prefix, role, reason, must_be_new=True)
+
+    if SEED_DEMO_DATA:
+        # Existing demo accounts are left as they are; their password is not reset from the env.
+        for prefix, role, reason in DEMO_ACCOUNTS:
+            _ensure_seeded_user(db, prefix, role, reason, must_be_new=False)
+
+        if db.scalar(select(func.count(Product.id))) == 0:
+            for name, ptype, price, description in DEMO_PRODUCTS:
+                db.add(Product(name=name, type=ptype, price=price, description=description))
+            logger.info("Seeded %d demo products.", len(DEMO_PRODUCTS))
+
+    db.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        try:
+            seed_initial_data(db)
+        except ConfigurationError as exc:
+            logger.critical("Startup aborted: %s", exc)
+            raise
+    yield
+    engine.dispose()
+
+
+# --------------------------------------------------------------------------- #
+# App setup
+# --------------------------------------------------------------------------- #
+# verify_csrf_token runs before every route (and before the route's own auth dependencies),
+# so any POST/PUT/PATCH/DELETE without this session's CSRF token is rejected with a 403.
+app = FastAPI(
+    title="Bean & Cocoa Coffee Shop",
+    version="0.1.0",
+    lifespan=lifespan,
+    dependencies=[Depends(verify_csrf_token)],
+    docs_url=None,
+    redoc_url=None,
+)
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SECRET_KEY,
+    session_cookie="coffee_session",
+    max_age=60 * 60 * 8,  # 8 hours
+    same_site="lax",
+    https_only=False,  # local development over http
+)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+app.include_router(auth_router.router)
+app.include_router(products.router)
+app.include_router(cart.router)
+app.include_router(orders.router)
+app.include_router(admin.router)
+
+# --------------------------------------------------------------------------- #
+# Error handling
+# --------------------------------------------------------------------------- #
+def _wants_json(request: Request) -> bool:
+    return "/api" in request.url.path
+
+
+@app.exception_handler(NotAuthenticatedError)
+async def not_authenticated_handler(request: Request, exc: NotAuthenticatedError):
+    flash(request, "Please log in to continue.", "warning")
+    target = request.url.path if request.method == "GET" else "/"
+    return RedirectResponse(f"/auth/login?{urlencode({'next': target})}", status_code=303)
+
+
+@app.exception_handler(PermissionDeniedError)
+async def permission_denied_handler(request: Request, exc: PermissionDeniedError):
+    return render(
+        request,
+        "error.html",
+        {"status_code": 403, "message": "You do not have permission to access this page."},
+        status_code=403,
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if _wants_json(request):
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    message = exc.detail if isinstance(exc.detail, str) else "Something went wrong."
+    if exc.status_code == 404 and message == "Not Found":
+        message = "The page you are looking for does not exist."
+    return render(request, "error.html", {"status_code": exc.status_code, "message": message}, exc.status_code)
+
+
+@app.exception_handler(OverflowError)
+async def overflow_handler(request: Request, exc: OverflowError):
+    """Safety net: a number too large for the database means no such record exists.
+
+    Ids are already range-checked (schemas.IdPath / MAX_DB_ID); this only stops a
+    missed case from turning into a 500 error.
+    """
+    logger.warning("Integer overflow on %s %s: %s", request.method, request.url.path, exc)
+    if _wants_json(request):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return render(
+        request,
+        "error.html",
+        {"status_code": 404, "message": "The page you are looking for does not exist."},
+        status_code=404,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    if _wants_json(request):
+        return JSONResponse({"detail": exc.errors()}, status_code=422)
+    return render(
+        request,
+        "error.html",
+        {"status_code": 422, "message": "The request contained invalid data."},
+        status_code=422,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Root routes
+# --------------------------------------------------------------------------- #
+@app.get("/", include_in_schema=False)
+def home(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user),
+):
+    coffees = db.scalars(select(Product).where(Product.type == "coffee").order_by(Product.name)).all()
+    chocolates = db.scalars(select(Product).where(Product.type == "chocolate").order_by(Product.name)).all()
+    discount_rule = db.get(DiscountRule, LOYALTY_DISCOUNT_RULE_ID)
+    return render(
+        request,
+        "home.html",
+        {"coffees": coffees, "chocolates": chocolates, "discount_rule": discount_rule},
+    )
+
+
+@app.get("/health", include_in_schema=False)
+def health():
+    return {"status": "ok"}
+
+
+# Wrap the complete FastAPI stack so headers also cover static files and generated
+# error responses, including unhandled 500 responses.
+app = SecurityHeadersMiddleware(app)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+
+
+========================================
+FILE: ./security_headers.py
+========================================
+"""ASGI middleware for browser security headers on every HTTP response."""
+
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+APP_CSP = (
+    "default-src 'self'; "
+    "base-uri 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self'; "
+    "connect-src 'self'; "
+    "font-src 'self'"
+)
+IMAGE_CSP = "default-src 'none'; sandbox"
+
+SECURITY_HEADER_NAMES = frozenset(
+    {
+        b"content-security-policy",
+        b"x-frame-options",
+        b"x-content-type-options",
+        b"referrer-policy",
+    }
+)
+SECURITY_HEADERS = {
+    b"x-frame-options": b"DENY",
+    b"x-content-type-options": b"nosniff",
+    b"referrer-policy": b"strict-origin-when-cross-origin",
+}
+
+
+class SecurityHeadersMiddleware:
+    """Apply browser protection headers, including to static and error responses."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        content_security_policy = IMAGE_CSP if path.startswith("/static/images/") else APP_CSP
+        protected_headers = {
+            **SECURITY_HEADERS,
+            b"content-security-policy": content_security_policy.encode("latin-1"),
+        }
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (name, value)
+                    for name, value in message.get("headers", [])
+                    if name.lower() not in SECURITY_HEADER_NAMES
+                ]
+                headers.extend(protected_headers.items())
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+========================================
+FILE: ./auth.py
+========================================
+"""Authentication helpers: password hashing and current-user dependencies."""
+
+from collections.abc import Callable
+from typing import Optional
+
+from fastapi import Depends, Request
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from database import get_db
+from models import User
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# Pre-computed hash used to keep login timing similar for unknown usernames.
+_DUMMY_HASH = pwd_context.hash("dummy-password-for-timing")
+
+SESSION_USER_KEY = "user_id"
+
+
+class NotAuthenticatedError(Exception):
+    """Raised when a route requires a logged-in user and there is none."""
+
+
+class PermissionDeniedError(Exception):
+    """Raised when the logged-in user lacks the required role."""
+
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return pwd_context.verify(password, password_hash)
+    except (ValueError, TypeError):
+        return False
+
+
+def authenticate_user(db: Session, username: str, password: str) -> Optional[User]:
+    user = db.scalar(select(User).where(User.username == username))
+    if user is None:
+        verify_password(password, _DUMMY_HASH)
+        return None
+    if not verify_password(password, user.password_hash):
+        return None
+    return user
+
+
+def login_user(request: Request, user: User) -> None:
+    """Store the user in the session, keeping the shopping cart."""
+    cart = request.session.get("cart", {})
+    request.session.clear()
+    request.session[SESSION_USER_KEY] = user.id
+    if cart:
+        request.session["cart"] = cart
+
+
+def logout_user(request: Request) -> None:
+    request.session.clear()
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db)) -> Optional[User]:
+    """Return the logged-in user or None for guests.
+
+    The user is also stored on request.state so templates can access it.
+    """
+    user: Optional[User] = None
+    user_id = request.session.get(SESSION_USER_KEY)
+    if user_id is not None:
+        user = db.get(User, user_id)
+        if user is None:
+            # Stale session (user deleted) - drop it.
+            request.session.pop(SESSION_USER_KEY, None)
+    request.state.current_user = user
+    return user
+
+
+def require_login(user: Optional[User] = Depends(get_current_user)) -> User:
+    if user is None:
+        raise NotAuthenticatedError()
+    return user
+
+
+def require_roles(*roles: str) -> Callable[..., User]:
+    """Dependency factory: allow only users whose role is in `roles`."""
+
+    def dependency(user: User = Depends(require_login)) -> User:
+        if user.role not in roles:
+            raise PermissionDeniedError()
+        return user
+
+    return dependency
+
+
+========================================
+FILE: ./docs/sast-runbook.md
+========================================
+# Static Analysis (Bandit + Semgrep) Runbook
+
+This runbook covers how to run the static analysis checks locally, on your own machine, before pushing, and how to handle what they find.
+
+| Item | Bandit | Semgrep |
+| --- | --- | --- |
+| What it checks | Python code | Python, Jinja/HTML templates, workflow files (OWASP Top 10 rules) |
+| Pinned version | `1.9.4` | `1.183.0` |
+| CI job | `Bandit` in [`.github/workflows/sast.yml`](../.github/workflows/sast.yml) | `Semgrep` in the same workflow |
+| Network use | None (fully offline) | Downloads the public rule packs only. No code is uploaded |
+
+Both CI jobs fail on **any** finding. If both commands in [section 3](#3-run-the-checks) pass locally, CI should pass too.
+
+For secret scanning, see the [Gitleaks runbook](gitleaks-runbook.md).
+
+---
+
+## 1. Why use a separate environment
+
+Install the scanners in their **own virtual environment**, outside the project:
+
+- They are development tools, not app dependencies, so they don't belong in `requirements.txt` or the app's `.venv`.
+- Semgrep has many dependencies that could clash with the app's pinned packages.
+- Keeping the environment outside the repo means it is never scanned, committed or picked up by `.gitignore` rules.
+
+The commands below use `%USERPROFILE%\.venvs\sast`. Admin rights are **not** needed.
+
+---
+
+## 2. Install (one-time)
+
+PowerShell, from any folder:
+
+```powershell
+python -m venv "$env:USERPROFILE\.venvs\sast"
+& "$env:USERPROFILE\.venvs\sast\Scripts\python.exe" -m pip install "bandit[sarif]==1.9.4" "semgrep==1.183.0"
+```
+
+Use the same versions as CI, so your local results match. Python 3.10 or newer is required for Semgrep.
+
+Activate the environment in each new terminal before running the checks:
+
+```powershell
+& "$env:USERPROFILE\.venvs\sast\Scripts\Activate.ps1"
+bandit --version     # bandit 1.9.4
+semgrep --version    # 1.183.0
+```
+
+If PowerShell refuses to run `Activate.ps1`, see [Troubleshooting](#8-troubleshooting).
+
+---
+
+## 3. Run the checks
+
+Run from the **repository root**, with the `sast` environment activated.
+
+### Bandit
+
+```powershell
+bandit -r . -x ./.venv
+```
+
+- `-r .` scans the project folder recursively.
+- `-x ./.venv` skips the app's virtual environment (installed libraries, not your code).
+- It exits with `1` if it finds any issue, and `0` if it finds none.
+
+### Semgrep
+
+```powershell
+$env:PYTHONUTF8 = "1"                  # avoids Unicode errors in the Windows console
+$env:SEMGREP_SEND_METRICS = "off"
+$env:SEMGREP_ENABLE_VERSION_CHECK = "0"
+semgrep scan --config p/python --config p/owasp-top-ten --metrics=off --error
+```
+
+- `--error` makes it exit with `1` on findings, as in CI.
+- **Semgrep only scans files tracked by git.** A new file isn't scanned until you `git add` it, but it doesn't need to be committed.
+- `PartialParsing` / `Syntax error ... was unexpected` messages for files in `templates/` are **not findings**. They mean the HTML parser didn't understand Jinja syntax such as `{% block %}` and skipped those lines. The scan still completes.
+
+### All checks in one go (including Gitleaks)
+
+```powershell
+& "$env:USERPROFILE\.venvs\sast\Scripts\Activate.ps1"
+$env:PYTHONUTF8 = "1"; $env:SEMGREP_SEND_METRICS = "off"; $env:SEMGREP_ENABLE_VERSION_CHECK = "0"
+
+bandit -r . -x ./.venv -q;                                                   $bandit  = $LASTEXITCODE
+semgrep scan --config p/python --config p/owasp-top-ten --metrics=off --error -q; $semgrep = $LASTEXITCODE
+gitleaks git . --redact --no-banner;                                         $leaks   = $LASTEXITCODE
+
+"Bandit: $bandit   Semgrep: $semgrep   Gitleaks: $leaks   (0 = pass)"
+```
+
+---
+
+## 4. Read the results
+
+The outputs below are illustrative examples, not findings in this codebase.
+
+### Bandit
+
+```
+>> Issue: [B608:hardcoded_sql_expressions] Possible SQL injection vector through string-based query construction.
+   Severity: Medium   Confidence: Low
+   Location: ./routers/products.py:42:11
+```
+
+- **Test ID** (`B608`): look it up in the [Bandit docs](https://bandit.readthedocs.io/en/latest/plugins/index.html) for an explanation and fix.
+- **Severity:** how bad it would be if it is a real issue.
+- **Confidence:** how sure Bandit is that it is a real issue. Low confidence means it's more likely a false positive, but you still need to check it.
+
+### Semgrep
+
+```
+.github/workflows/secret-scan.yml
+   ❯❱ yaml.github-actions.security.github-actions-mutable-action-tag
+        Using a mutable tag for an action ...
+         20┆ uses: actions/checkout@v4
+```
+
+- The **rule ID** (`yaml.github-actions...`) is what you need to silence a false positive.
+- Each finding includes a short explanation, and often a link with more detail.
+
+To get a report file like the one CI uploads, add `-f sarif -o bandit.sarif` to the Bandit command, or `--sarif-output=semgrep.sarif` to the Semgrep one. SARIF files open in VS Code with the *SARIF Viewer* extension. Don't commit them.
+
+---
+
+## 5. Decide: real issue or false positive?
+
+| Ask | If yes |
+| --- | --- |
+| Can a user, request, file or environment value reach this line? | Treat as **real**. Fix it ([section 6](#6-fix-a-real-issue)) |
+| Is the input fully under our control (a constant, a validated enum, a parameterised query)? | Probably a **false positive** ([section 7](#7-mark-a-false-positive)) |
+| Not sure? | Treat it as real, or ask for a review |
+
+The pull request description or a code comment should say **why** a finding was dismissed.
+
+---
+
+## 6. Fix a real issue
+
+Common findings and fixes for this codebase:
+
+| Finding | Fix |
+| --- | --- |
+| SQL built with `%`, `+` or f-strings (`B608`, `sqlalchemy-execute-raw-query`) | Use SQLAlchemy `select()` or bound parameters: `text("... WHERE id = :id")` with `{"id": value}` |
+| `subprocess` with `shell=True` (`B602`) | Pass a list of arguments without `shell=True` |
+| `eval` / `exec` (`B307`, `B102`) | Use `ast.literal_eval` for data, or remove it |
+| `pickle` / `yaml.load` (`B301`, `B506`) | Use JSON, or `yaml.safe_load` |
+| Weak hash for passwords (`B303`, `B324`) | Use the existing `passlib` bcrypt helpers in `auth.py` |
+| Hard-coded password (`B105`–`B107`) | Read it from the environment (see `.env.example`) |
+| Jinja `autoescape=False` or `\|safe` on user input | Keep autoescaping on; don't mark user input as safe |
+| Mutable action tag in a workflow | Pin to a full commit SHA with the version in a comment, e.g. `actions/checkout@<sha> # v4.3.1` |
+
+After fixing, re-run the check to confirm the finding is gone.
+
+---
+
+## 7. Mark a false positive
+
+Always use the **narrowest** suppression, always name the specific rule, and add a reason.
+
+### Bandit: `# nosec`
+
+```python
+query = text(f"SELECT * FROM {TABLE_NAME}")  # nosec B608 - TABLE_NAME is a module constant
+```
+
+- Always include the test ID (`B608`). A bare `# nosec` hides **every** check on that line.
+- Bandit counts suppressed lines in its report (`Total lines skipped (#nosec)`), so they stay visible in review.
+
+### Semgrep: `# nosemgrep`
+
+```python
+query = text(f"SELECT * FROM {TABLE_NAME}")  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query
+```
+
+In YAML or HTML, use that file's comment syntax, for example `# nosemgrep: <rule-id>` in YAML.
+
+### Skipping files
+
+- **Bandit:** add paths to `-x`, e.g. `-x ./.venv,./tests`. Change the same option in `sast.yml`.
+- **Semgrep:** create a `.semgrepignore` file in the repo root (same syntax as `.gitignore`).
+
+Skipping whole files hides every future issue in them. Prefer line-level suppressions, and get any file exclusion reviewed.
+
+---
+
+## 8. Troubleshooting
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| `Activate.ps1 cannot be loaded because running scripts is disabled` | The PowerShell execution policy blocks scripts | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once (no admin needed), or call the tools directly: `& "$env:USERPROFILE\.venvs\sast\Scripts\bandit.exe" ...` |
+| `bandit` / `semgrep` is not recognized | The `sast` environment isn't activated in this terminal | Run the `Activate.ps1` line from [section 2](#2-install-one-time) |
+| `UnicodeEncodeError` from Semgrep | The Windows console isn't using UTF-8 | Set `$env:PYTHONUTF8 = "1"` before running |
+| Semgrep finds nothing in a new file | It only scans files tracked by git | `git add` the file first |
+| Semgrep fails to download rules | No internet, or a proxy is blocking `semgrep.dev` | Check your connection. Bandit still works offline |
+| Bandit reports issues in `.venv` | The `-x` option is missing or the path is wrong | Run from the repo root with `-x ./.venv` |
+| CI fails but local passes | Different versions, or new files Semgrep didn't see | Check `--version` against the pinned versions, and `git add` new files |
+| Many `PartialParsing` messages for templates | Jinja syntax inside HTML | Expected. Not findings, and they don't fail the scan |
+
+---
+
+## 9. Upgrade the scanners
+
+1. Pick a release from PyPI ([Bandit](https://pypi.org/project/bandit/#history), [Semgrep](https://pypi.org/project/semgrep/#history)). Avoid ones published in the last couple of weeks.
+2. Update `BANDIT_VERSION` / `SEMGREP_VERSION` in [`.github/workflows/sast.yml`](../.github/workflows/sast.yml).
+3. Update the versions in [section 2](#2-install-one-time) of this runbook and the table at the top.
+4. Reinstall locally: `pip install "bandit[sarif]==X.Y.Z" "semgrep==X.Y.Z"` in the `sast` environment.
+5. Run both checks. New versions often add rules, so fix or triage any new findings in the same pull request.
+
+---
+
+## 10. Known gaps
+
+- **Bandit** only reads Python, one file at a time. It doesn't follow data between files, so it can't tell whether a value really comes from a user.
+- **Semgrep** with these free rule packs is narrow: in testing it caught `shell=True` but **missed** SQL string formatting, `pickle.loads` and `eval`, which Bandit caught. That's why both run.
+- Neither tool finds **logic flaws**: broken access control (e.g. a missing role check on an admin route), IDOR (viewing another user's order by changing the ID), business-logic bugs, or CSRF design issues. These need code review and testing.
+- Neither checks **dependencies** for known vulnerabilities. That needs a separate tool such as `pip-audit`.
+
+A clean scan means no known risky patterns were detected. It does not mean the code is secure.
+
+
+========================================
+FILE: ./docs/gitleaks-runbook.md
+========================================
+# Gitleaks Secret Scanning Runbook
+
+This runbook covers how secret scanning works in this repository, how to run it locally, and what to do when it finds something.
+
+For static code analysis (Bandit and Semgrep), see the [static analysis runbook](sast-runbook.md).
+
+| Item | Value |
+| --- | --- |
+| Tool | [Gitleaks](https://github.com/gitleaks/gitleaks) (open source, MIT) |
+| Pinned version | `8.28.0` |
+| CI workflow | [`.github/workflows/secret-scan.yml`](../.github/workflows/secret-scan.yml) |
+| Config | [`.gitleaks.toml`](../.gitleaks.toml) |
+| Ignore list | `.gitleaksignore` (create it when needed) |
+
+---
+
+## 1. How it works
+
+- Gitleaks scans files and git history for secrets: cloud keys, API tokens, private keys, JWTs and generic high-entropy strings.
+- The scan runs **entirely on the CI runner**. No code is sent to an external scanning service, and no account, licence or API token is needed.
+- The CI job downloads the official Gitleaks release binary and **checks it against a pinned SHA-256 checksum** before running it. If the checksum doesn't match, the job stops.
+- The CI job fetches the full history (`fetch-depth: 0`), so **every commit** is scanned, not just the latest code.
+
+### When it runs
+
+| Trigger | When |
+| --- | --- |
+| `push` | Every push to any branch |
+| `pull_request` | When a PR is opened and on every new commit to it |
+| `workflow_dispatch` | Manually: **Actions** tab → **Secret scan** → **Run workflow** |
+
+### Outcome
+
+- **Green ✓**: no leaks found.
+- **Red ✗**: at least one finding. Secret values are redacted in the job log. The full report is attached to the run as the `gitleaks-report` artifact (SARIF format).
+
+> **Note:** A failed scan only blocks merges if branch protection requires it. See [section 7](#7-enforcement).
+
+---
+
+## 2. Install Gitleaks locally (Windows, no admin)
+
+Gitleaks is a single `.exe`, so it doesn't need an installer or admin rights.
+
+```powershell
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+$v   = "8.28.0"
+$zip = "$env:TEMP\gitleaks.zip"
+$tmp = "$env:TEMP\gitleaks-extract"
+Invoke-WebRequest "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_windows_x64.zip" -OutFile $zip
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "DA6458E8864AF553807DE1C46A7A8EAC0880BD6B99BA56288E87E86A45AF884F") { throw "Checksum mismatch - do not use this file" }
+Expand-Archive $zip -DestinationPath $tmp -Force
+New-Item -ItemType Directory -Force "$env:USERPROFILE\bin" | Out-Null
+Copy-Item "$tmp\gitleaks.exe" "$env:USERPROFILE\bin\gitleaks.exe" -Force
+```
+
+Add the folder to your user PATH (one-time, no admin needed):
+
+```powershell
+$p = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($p -notlike "*$env:USERPROFILE\bin*") {
+    [Environment]::SetEnvironmentVariable("Path", "$p;$env:USERPROFILE\bin", "User")
+}
+$env:Path += ";$env:USERPROFILE\bin"   # apply to the current terminal too
+gitleaks version                       # should print 8.28.0
+```
+
+Restart VS Code fully so its integrated terminal picks up the new PATH.
+
+**Alternative: Docker (no install)**
+
+```powershell
+docker run --rm -v "${PWD}:/repo" ghcr.io/gitleaks/gitleaks:v8.28.0 dir /repo -v --redact
+```
+
+**Other platforms:** download the matching archive from the [v8.28.0 release](https://github.com/gitleaks/gitleaks/releases/tag/v8.28.0) and verify it against `gitleaks_8.28.0_checksums.txt`.
+
+---
+
+## 3. Run a scan
+
+Run from the repository root. `.gitleaks.toml` and `.gitleaksignore` are picked up automatically.
+
+| Command | What it scans |
+| --- | --- |
+| `gitleaks git . -v --redact` | Every commit in history (**same as CI**) |
+| `gitleaks dir . -v --redact` | Current files, including uncommitted changes |
+| `gitleaks git . -v` | Same as the first, but shows secret values. Use it only to check a finding, and not while screen-sharing |
+
+**Before pushing**, run both `git` and `dir` scans.
+
+Expected clean output:
+
+```
+INF scanned ~108645 bytes (108.64 KB) in 45.3ms
+INF no leaks found
+```
+
+Gitleaks exits with code `1` when it finds leaks, and `0` when it doesn't.
+
+---
+
+## 4. Triage a finding
+
+Each finding looks like this:
+
+```
+Finding:     SECRET_KEY = "REDACTED"
+RuleID:      generic-api-key
+File:        main.py
+Line:        30
+Commit:      64c99e1...
+Fingerprint: 64c99e1...:main.py:generic-api-key:30
+```
+
+To decide whether it's real:
+
+1. **Is it an actual credential?** A real key, token, password or private key, even an expired or test one, counts as **real**. Go to [section 6](#6-handle-a-real-secret).
+2. **Is it a placeholder, a dummy value, a hash, or test data that grants no access?** That's a **false positive**. Go to [section 5](#5-mark-a-false-positive).
+3. **Not sure?** Treat it as real.
+
+---
+
+## 5. Mark a false positive
+
+Use the narrowest option that works.
+
+### a) `.gitleaksignore`: one specific finding (preferred)
+
+Create `.gitleaksignore` in the repo root and add one fingerprint per line, with a comment explaining why:
+
+```
+# Dummy value used for timing-safe login checks, not a credential
+64c99e1...:auth.py:generic-api-key:17
+```
+
+- Fingerprints from `git` scans include the commit hash, so they only match that commit. This is the right way to handle findings in old history.
+- Fingerprints from `dir` scans have no commit hash (`file:rule:line`).
+- Commit `.gitleaksignore` so CI uses it too.
+
+### b) Inline comment: a line in current code
+
+```python
+EXAMPLE_TOKEN = "not-a-real-token"  # gitleaks:allow
+```
+
+This only covers commits that **contain** the comment. Older commits still have the line without it, so CI's history scan will still flag those. Use option (a) for them.
+
+### c) Allowlist in `.gitleaks.toml`: a whole folder or pattern
+
+```toml
+[allowlist]
+paths = [
+  '''(^|/)\.venv/''',
+  '''(^|/)__pycache__/''',
+  '''\.db$''',
+  '''(^|/)tests/fixtures/''',       # example: skip a folder
+]
+regexes = [
+  '''dummy-password-for-timing''',  # example: skip a known harmless value
+]
+```
+
+Keep allowlists narrow, because a broad pattern can hide real leaks. Every allowlist change should go through code review.
+
+---
+
+## 6. Handle a real secret
+
+**Do not** add a real secret to `.gitleaksignore`. Treat it as compromised as soon as it has been committed, even if it was never pushed.
+
+1. **Revoke or rotate the secret** with whoever issued it (cloud console, API provider, database). This is the step that actually removes the risk.
+2. **Remove it from the code.** Load it from an environment variable or a `.env` file instead. `.env` is already in `.gitignore`.
+3. **Commit the fix** and confirm the next CI run goes green. Until then the old commit is still flagged, so add its fingerprint to `.gitleaksignore` with a comment such as `# rotated on YYYY-MM-DD`.
+4. **Rewrite history only if needed**, for example if the repo is public or the secret can't be rotated:
+   ```powershell
+   pip install git-filter-repo
+   git filter-repo --replace-text replacements.txt   # lines like: literal-secret==>REMOVED
+   git push --force-with-lease
+   ```
+   Tell your collaborators first, because everyone will need to re-clone.
+5. **Record it:** what leaked, when, how long it was exposed, and when it was rotated.
+
+---
+
+## 7. Enforcement
+
+To stop merges when the scan fails:
+
+1. Go to GitHub → **Settings** → **Branches** → **Add branch protection rule** for `main`.
+2. Turn on **Require status checks to pass before merging**.
+3. Select the **Gitleaks** check.
+
+Optional extra layers:
+
+- **GitHub push protection** (Settings → Code security): blocks pushes that contain known secret formats before they reach GitHub. It's free for public repos.
+- **Local pre-commit hook:** catches secrets before they are committed at all.
+
+---
+
+## 8. Upgrade Gitleaks
+
+1. Pick a release from the [releases page](https://github.com/gitleaks/gitleaks/releases). Avoid ones published in the last couple of weeks.
+2. Get its checksum file:
+   ```powershell
+   $v = "X.Y.Z"
+   (Invoke-WebRequest "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_checksums.txt").Content
+   ```
+3. Update `GITLEAKS_VERSION` and `GITLEAKS_SHA256` (using the `linux_x64.tar.gz` line) in `.github/workflows/secret-scan.yml`.
+4. Update the version and Windows checksum (the `windows_x64.zip` line) in [section 2](#2-install-gitleaks-locally-windows-no-admin) of this runbook.
+5. Run the scan locally with the new version, then open a PR. CI will confirm it works.
+
+---
+
+## 9. Troubleshooting
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| `gitleaks : The term 'gitleaks' is not recognized` | The install folder isn't on PATH | Run the PATH step in [section 2](#2-install-gitleaks-locally-windows-no-admin), or call `& "$env:USERPROFILE\bin\gitleaks.exe"` directly |
+| Works in a new terminal but not in VS Code | VS Code keeps the PATH it started with | Fully restart VS Code |
+| `choco install` fails with `Access to the path ... is denied` / lock file error | Chocolatey needs an admin shell | Use the no-admin install in section 2. Or open an admin shell, delete the stale lock file named in the error, and retry |
+| Docker `git` scan fails with `dubious ownership` | Windows file ownership seen from inside the container | Use `dir` mode in Docker, or the native binary for history scans |
+| CI fails at `sha256sum -c` | The download doesn't match the pinned checksum | **Don't bypass it.** Check the version/checksum pair. If they're correct, treat the download as untrusted and investigate |
+| CI finds something the local scan didn't | You ran `dir` locally, but CI runs `git` | Run `gitleaks git . -v --redact` locally |
+| Scan is slow or flags library files | A folder that should be skipped is being scanned | Add it to `paths` in `.gitleaks.toml` |
+
+---
+
+## 10. Known gaps
+
+Gitleaks detects things that *look like* secrets. It won't catch:
+
+- **Weak hard-coded passwords**, such as `password = "admin12345"`. Gitleaks treats them as ordinary strings, so they have to be found by code review.
+- Secrets in formats it has no rule for, or that are obfuscated or split across lines.
+- Secrets that never enter git (shell history, logs, screenshots).
+
+A clean scan means no detectable secrets. It does not mean there are no secrets.
+
+
+========================================
+FILE: ./templating.py
+========================================
+"""Jinja2 template setup plus helpers for flash messages and page rendering."""
+
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import Request
+from fastapi.templating import Jinja2Templates
+
+from csrf import get_csrf_token
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+IMAGES_DIR = STATIC_DIR / "images"
+
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def _format_eur(value: Any) -> str:
+    try:
+        return f"€{float(value):,.2f}"
+    except (TypeError, ValueError):
+        return "€0.00"
+
+
+def _format_dt(value: Any) -> str:
+    return value.strftime("%Y-%m-%d %H:%M") if value else ""
+
+
+templates.env.filters["eur"] = _format_eur
+templates.env.filters["dt"] = _format_dt
+
+
+def flash(request: Request, message: str, category: str = "info") -> None:
+    """Queue a one-time message to show on the next rendered page."""
+    flashes = list(request.session.get("_flashes", []))
+    flashes.append({"message": message, "category": category})
+    request.session["_flashes"] = flashes
+
+
+def pop_flashes(request: Request) -> list[dict[str, str]]:
+    return request.session.pop("_flashes", [])
+
+
+def cart_item_count(request: Request) -> int:
+    cart = request.session.get("cart", {})
+    return sum(int(q) for q in cart.values()) if isinstance(cart, dict) else 0
+
+
+def render(
+    request: Request,
+    template_name: str,
+    context: Optional[dict[str, Any]] = None,
+    status_code: int = 200,
+):
+    """Render a template with the common layout context injected."""
+    ctx: dict[str, Any] = {
+        "current_user": getattr(request.state, "current_user", None),
+        "cart_count": cart_item_count(request),
+        "flashes": pop_flashes(request),
+        # Put in every state-changing form: <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        "csrf_token": get_csrf_token(request),
+    }
+    if context:
+        ctx.update(context)
+    return templates.TemplateResponse(request, template_name, ctx, status_code=status_code)
+
+
+def safe_redirect_target(target: Optional[str], default: str = "/") -> str:
+    """Only allow relative, same-site redirect targets."""
+    if target and target.startswith("/") and not target.startswith("//") and "\\" not in target:
+        return target
+    return default
+
+
+========================================
+FILE: ./schemas.py
+========================================
+"""Pydantic models used to validate all user input and serialise API output."""
+
+from typing import Annotated, Literal, Optional
+
+from fastapi import Path
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+USERNAME_PATTERN = r"^[A-Za-z0-9_.-]+$"
+
+# Largest value a database INTEGER primary key can hold (signed 64-bit, SQLite and others).
+# Python ints are unbounded, so a bigger id makes the DB driver raise OverflowError (a 500).
+MAX_DB_ID = 2**63 - 1
+
+# Use for every integer id in a URL path: out-of-range or non-integer values get a 422.
+IdPath = Annotated[int, Path(gt=0, le=MAX_DB_ID)]
+
+RoleLiteral = Literal["loyalty", "staff", "admin"]
+ProductTypeLiteral = Literal["coffee", "chocolate"]
+OrderStatusLiteral = Literal["pending", "preparing", "ready", "delivering", "completed", "cancelled"]
+OrderTypeLiteral = Literal["pickup", "delivery"]
+
+
+def format_validation_errors(exc: ValidationError) -> list[str]:
+    """Turn a Pydantic ValidationError into human readable messages for templates."""
+    messages: list[str] = []
+    for err in exc.errors():
+        msg = err.get("msg", "Invalid value")
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        loc = [str(part) for part in err.get("loc", ()) if part != "__root__"]
+        field = loc[-1].replace("_", " ").capitalize() if loc else ""
+        messages.append(f"{field}: {msg}" if field else msg)
+    return messages
+
+
+def _strip_or_none(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+# --------------------------------------------------------------------------- #
+# Authentication / users
+# --------------------------------------------------------------------------- #
+class LoginForm(BaseModel):
+    username: str = Field(min_length=1, max_length=32)
+    password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("username")
+    @classmethod
+    def strip_username(cls, v: str) -> str:
+        return v.strip()
+
+
+class UserCreate(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=USERNAME_PATTERN)
+    # bcrypt only uses the first 72 bytes of a password.
+    password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def strip_username(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+
+class RegisterForm(UserCreate):
+    confirm_password: str
+
+    @model_validator(mode="after")
+    def passwords_match(self) -> "RegisterForm":
+        if self.password != self.confirm_password:
+            raise ValueError("Passwords do not match")
+        return self
+
+
+class AdminUserCreate(UserCreate):
+    role: RoleLiteral
+
+
+class UserRoleUpdate(BaseModel):
+    role: RoleLiteral
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    role: RoleLiteral
+
+
+# --------------------------------------------------------------------------- #
+# Products
+# --------------------------------------------------------------------------- #
+class ProductBase(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    type: ProductTypeLiteral
+    price: float = Field(gt=0, le=1000)
+    description: str = Field(default="", max_length=1000)
+
+    @field_validator("name", "description", mode="before")
+    @classmethod
+    def strip_text(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("price")
+    @classmethod
+    def round_price(cls, v: float) -> float:
+        return round(v, 2)
+
+
+class ProductCreate(ProductBase):
+    pass
+
+
+class ProductUpdate(ProductBase):
+    pass
+
+
+class ProductOut(ProductBase):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    image_path: Optional[str] = None
+
+
+# --------------------------------------------------------------------------- #
+# Cart / checkout
+# --------------------------------------------------------------------------- #
+class CartItemAdd(BaseModel):
+    product_id: int = Field(gt=0, le=MAX_DB_ID)
+    quantity: int = Field(default=1, ge=1, le=99)
+
+
+class CartItemUpdate(BaseModel):
+    product_id: int = Field(gt=0, le=MAX_DB_ID)
+    # 0 removes the item from the cart.
+    quantity: int = Field(ge=0, le=99)
+
+
+class CheckoutForm(BaseModel):
+    customer_name: str = Field(min_length=1, max_length=100)
+    order_type: OrderTypeLiteral
+    delivery_address: Optional[str] = Field(default=None, max_length=300)
+    delivery_instructions: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("customer_name", mode="before")
+    @classmethod
+    def strip_name(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("delivery_address", "delivery_instructions", mode="before")
+    @classmethod
+    def blank_to_none(cls, v):
+        return _strip_or_none(v) if isinstance(v, str) or v is None else v
+
+    @model_validator(mode="after")
+    def address_required_for_delivery(self) -> "CheckoutForm":
+        if self.order_type == "delivery" and not self.delivery_address:
+            raise ValueError("A delivery address is required for delivery orders")
+        if self.order_type == "pickup":
+            self.delivery_address = None
+        return self
+
+
+# --------------------------------------------------------------------------- #
+# Orders / discounts
+# --------------------------------------------------------------------------- #
+class OrderStatusUpdate(BaseModel):
+    status: OrderStatusLiteral
+
+
+class DiscountRuleUpdate(BaseModel):
+    percentage: float = Field(ge=0, le=100)
+    min_total: float = Field(ge=0, le=10000)
+    is_active: bool = False
+
+    @field_validator("percentage", "min_total")
+    @classmethod
+    def round_values(cls, v: float) -> float:
+        return round(v, 2)
+
+
+========================================
+FILE: ./templates/checkout.html
+========================================
+{% extends "base.html" %}
+{% block title %}Checkout{% endblock %}
+{% block content %}
+<h1>Checkout</h1>
+<div class="two-col">
+    <form method="post" action="/cart/checkout" class="stacked card padded" id="checkout-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <h2>Your details</h2>
+        <label>Name for the order
+            <input type="text" name="customer_name" value="{{ form.customer_name or '' }}" required maxlength="100">
+        </label>
+
+        <fieldset>
+            <legend>How would you like to get your order?</legend>
+            <label class="radio">
+                <input type="radio" name="order_type" value="pickup" {% if form.order_type != 'delivery' %}checked{% endif %}>
+                Pickup in store
+            </label>
+            <label class="radio">
+                <input type="radio" name="order_type" value="delivery" {% if form.order_type == 'delivery' %}checked{% endif %}>
+                Delivery
+            </label>
+        </fieldset>
+
+        <div id="delivery-fields">
+            <label>Delivery address
+                <textarea name="delivery_address" id="delivery_address" rows="3" maxlength="300">{{ form.delivery_address or '' }}</textarea>
+            </label>
+        </div>
+
+        <label>Special instructions <small class="muted">(optional &ndash; e.g. "extra hot", "ring the doorbell")</small>
+            <textarea name="delivery_instructions" rows="3" maxlength="500">{{ form.delivery_instructions or '' }}</textarea>
+        </label>
+
+        <div class="payment-box">
+            <h2>Payment</h2>
+            <p class="muted small">Demo mode: no real payment is taken.</p>
+            <button type="submit" class="btn btn-pay">Pay Now &middot; {{ summary.total | eur }}</button>
+        </div>
+    </form>
+
+    <aside class="card padded">
+        <h2>Order summary</h2>
+        <ul class="summary-list">
+            {% for line in summary.lines %}
+                <li><span>{{ line.quantity }} &times; {{ line.product.name }}</span><span>{{ line.line_total | eur }}</span></li>
+            {% endfor %}
+        </ul>
+        {% include "_cart_totals.html" %}
+        <p><a href="/cart">Edit cart</a></p>
+    </aside>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='js/checkout.js') }}" defer></script>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/staff_dashboard.html
+========================================
+{% extends "base.html" %}
+{% block title %}Orders Dashboard{% endblock %}
+{% block content %}
+<h1>Order fulfilment</h1>
+<div class="filters">
+    <a class="pill {% if view == 'active' %}active{% endif %}" href="/orders/dashboard?view=active">Active</a>
+    <a class="pill {% if view == 'past' %}active{% endif %}" href="/orders/dashboard?view=past">Past</a>
+    <a class="pill {% if view == 'all' %}active{% endif %}" href="/orders/dashboard?view=all">All</a>
+</div>
+
+{% if orders %}
+<div class="order-board">
+    {% for order in orders %}
+        <div class="card padded order-card">
+            <div class="order-head">
+                <h3><a href="/orders/{{ order.id }}">#{{ order.id }}</a> &middot; {{ order.customer_name }}</h3>
+                <span class="status status-{{ order.status }}">{{ order.status }}</span>
+            </div>
+            <p class="muted small">
+                {{ order.created_at | dt }} &middot;
+                <strong>{{ order.order_type | upper }}</strong>
+                {% if order.user %}&middot; {{ order.user.username }} ({{ order.user.role }}){% else %}&middot; guest{% endif %}
+            </p>
+
+            {% if order.order_type == 'delivery' %}
+                <p><strong>Address:</strong> <span class="prewrap">{{ order.delivery_address }}</span></p>
+            {% endif %}
+            <p><strong>Instructions:</strong> <span class="prewrap">{{ order.delivery_instructions or '—' }}</span></p>
+
+            <ul class="summary-list">
+                {% for item in order.items %}
+                    <li><span>{{ item.quantity }} &times; {{ item.product_name }}</span><span>{{ item.line_total | eur }}</span></li>
+                {% endfor %}
+            </ul>
+            <p class="order-total">
+                Total: <strong>{{ order.total_price | eur }}</strong>
+                {% if order.discount_applied > 0 %}<small class="muted">(discount {{ order.discount_applied | eur }})</small>{% endif %}
+            </p>
+
+            <form method="post" action="/orders/{{ order.id }}/status" class="inline-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next" value="/orders/dashboard?view={{ view }}">
+                <select name="status" aria-label="Status">
+                    {% for s in statuses %}
+                        {% if not (order.order_type == 'pickup' and s == 'delivering') %}
+                            <option value="{{ s }}" {% if s == order.status %}selected{% endif %}>{{ s }}</option>
+                        {% endif %}
+                    {% endfor %}
+                </select>
+                <button type="submit" class="btn btn-small">Update</button>
+            </form>
+        </div>
+    {% endfor %}
+</div>
+{% else %}
+<p class="muted">No {{ view if view != 'all' else '' }} orders.</p>
+{% endif %}
+{% endblock %}
+
+
+========================================
+FILE: ./templates/admin_dashboard.html
+========================================
+{% extends "base.html" %}
+{% block title %}Admin{% endblock %}
+{% block content %}
+<h1>Admin dashboard</h1>
+
+<div class="stats">
+    <div class="card padded stat"><span class="stat-value">{{ stats.total_orders }}</span><span class="muted">orders</span></div>
+    <div class="card padded stat"><span class="stat-value">{{ stats.active_orders }}</span><span class="muted">active</span></div>
+    <div class="card padded stat"><span class="stat-value">{{ stats.revenue | eur }}</span><span class="muted">revenue</span></div>
+    <div class="card padded stat"><a class="btn" href="/orders/dashboard">Open orders dashboard</a></div>
+</div>
+
+<!-- Discount rules -->
+<section id="discount" class="card padded">
+    <h2>Loyalty discount</h2>
+    <form method="post" action="/admin/discount" class="inline-form wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Discount %
+            <input type="number" name="percentage" step="0.01" min="0" max="100"
+                   value="{{ '%g' % discount_rule.percentage if discount_rule else 20 }}" required>
+        </label>
+        <label>Applies when cart total exceeds (€)
+            <input type="number" name="min_total" step="0.01" min="0"
+                   value="{{ '%.2f' % discount_rule.min_total if discount_rule else '20.00' }}" required>
+        </label>
+        <label class="checkbox">
+            <input type="checkbox" name="is_active" value="true" {% if not discount_rule or discount_rule.is_active %}checked{% endif %}>
+            Enabled
+        </label>
+        <button type="submit" class="btn btn-small">Save discount</button>
+    </form>
+</section>
+
+<!-- Products -->
+<section id="products" class="card padded">
+    <div class="section-head">
+        <h2>Products</h2>
+        <a class="btn btn-small" href="/products/new">+ Add product</a>
+    </div>
+    <table class="table">
+        <thead><tr><th>Image</th><th>Name</th><th>Type</th><th>Price</th><th>Upload image</th><th>Actions</th></tr></thead>
+        <tbody>
+        {% for product in products %}
+            <tr>
+                <td><img class="thumb" src="{{ url_for('static', path=(product.image_path or ('images/placeholder-' ~ product.type ~ '.svg'))) }}" alt=""></td>
+                <td><a href="/products/{{ product.id }}">{{ product.name }}</a></td>
+                <td>{{ product.type }}</td>
+                <td>{{ product.price | eur }}</td>
+                <td>
+                    <form method="post" action="/products/{{ product.id }}/image" enctype="multipart/form-data" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="file" name="image" accept=".png,.jpg,.jpeg,.gif,.webp" required>
+                        <button type="submit" class="btn btn-small btn-secondary">Upload</button>
+                    </form>
+                </td>
+                <td class="nowrap">
+                    <a class="btn btn-small btn-secondary" href="/products/{{ product.id }}/edit">Edit</a>
+                    <form method="post" action="/products/{{ product.id }}/delete" class="inline"
+                          data-confirm="Delete this product?">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                    </form>
+                </td>
+            </tr>
+        {% else %}
+            <tr><td colspan="6" class="muted">No products yet.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+
+<!-- Users -->
+<section id="users" class="card padded">
+    <h2>Users</h2>
+    <table class="table">
+        <thead><tr><th>Username</th><th>Role</th><th>Created</th><th>Change role</th><th></th></tr></thead>
+        <tbody>
+        {% for user in users %}
+            <tr>
+                <td>{{ user.username }}{% if user.id == current_user.id %} <small class="muted">(you)</small>{% endif %}</td>
+                <td><span class="tag">{{ user.role }}</span></td>
+                <td>{{ user.created_at | dt }}</td>
+                <td>
+                    <form method="post" action="/admin/users/{{ user.id }}/role" class="inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <select name="role" aria-label="Role">
+                            {% for r in roles %}
+                                <option value="{{ r }}" {% if r == user.role %}selected{% endif %}>{{ r }}</option>
+                            {% endfor %}
+                        </select>
+                        <button type="submit" class="btn btn-small btn-secondary">Save</button>
+                    </form>
+                </td>
+                <td>
+                    {% if user.id != current_user.id %}
+                        <form method="post" action="/admin/users/{{ user.id }}/delete" class="inline"
+                              data-confirm="Delete this user?">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-small btn-danger">Delete</button>
+                        </form>
+                    {% endif %}
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+
+    <h3>Create user</h3>
+    <form method="post" action="/admin/users" class="inline-form wrap">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Username
+            <input type="text" name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+">
+        </label>
+        <label>Password
+            <input type="password" name="password" required minlength="8" maxlength="72" autocomplete="new-password">
+        </label>
+        <label>Role
+            <select name="role">
+                {% for r in roles %}<option value="{{ r }}" {% if r == 'staff' %}selected{% endif %}>{{ r }}</option>{% endfor %}
+            </select>
+        </label>
+        <button type="submit" class="btn btn-small">Create user</button>
+    </form>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', path='js/admin.js') }}" defer></script>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/base.html
+========================================
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Bean &amp; Cocoa{% endblock %} | Bean &amp; Cocoa</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='css/style.css') }}">
+</head>
+<body>
+<header class="site-header">
+    <div class="container header-inner">
+        <a class="brand" href="/">&#9749; Bean &amp; Cocoa</a>
+        <nav class="nav">
+            <a href="/">Home</a>
+            <a href="/products">Menu</a>
+            <a href="/cart">Cart{% if cart_count %} <span class="badge">{{ cart_count }}</span>{% endif %}</a>
+            {% if current_user %}
+                <a href="/orders/my">My Orders</a>
+                {% if current_user.role in ['staff', 'admin'] %}
+                    <a href="/orders/dashboard">Orders Dashboard</a>
+                {% endif %}
+                {% if current_user.role == 'admin' %}
+                    <a href="/admin">Admin</a>
+                {% endif %}
+                <span class="nav-user">{{ current_user.username }} <small>({{ current_user.role }})</small></span>
+                <form method="post" action="/auth/logout" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="link-button">Logout</button>
+                </form>
+            {% else %}
+                <a href="/auth/login">Login</a>
+                <a href="/auth/register">Join Loyalty</a>
+            {% endif %}
+        </nav>
+    </div>
+</header>
+
+<main class="container">
+    {% for f in flashes %}
+        <div class="flash flash-{{ f.category }}">{{ f.message }}</div>
+    {% endfor %}
+
+    {% if errors %}
+        <div class="flash flash-error">
+            <ul class="error-list">
+                {% for e in errors %}<li>{{ e }}</li>{% endfor %}
+            </ul>
+        </div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+</main>
+
+<footer class="site-footer">
+    <div class="container">Bean &amp; Cocoa Coffee Shop &middot; v0 baseline</div>
+</footer>
+{% block scripts %}{% endblock %}
+</body>
+</html>
+
+
+========================================
+FILE: ./templates/_product_card.html
+========================================
+{# Expects `product` in scope. #}
+<div class="card product-card">
+    <a href="/products/{{ product.id }}">
+        <img class="product-image"
+             src="{{ url_for('static', path=(product.image_path or ('images/placeholder-' ~ product.type ~ '.svg'))) }}"
+             alt="{{ product.name }}">
+    </a>
+    <div class="card-body">
+        <h3><a href="/products/{{ product.id }}">{{ product.name }}</a></h3>
+        <span class="tag tag-{{ product.type }}">{{ product.type }}</span>
+        <p class="muted">{{ product.description }}</p>
+        <div class="card-footer">
+            <strong class="price">{{ product.price | eur }}</strong>
+            <form method="post" action="/cart/add" class="inline add-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="product_id" value="{{ product.id }}">
+                <input type="hidden" name="next" value="{{ request.url.path }}">
+                <input type="number" name="quantity" value="1" min="1" max="99" class="qty-input" aria-label="Quantity">
+                <button type="submit" class="btn btn-small">Add</button>
+            </form>
+        </div>
+    </div>
+</div>
+
+
+========================================
+FILE: ./templates/order_detail.html
+========================================
+{% extends "base.html" %}
+{% block title %}Order #{{ order.id }}{% endblock %}
+{% block content %}
+<p>
+    {% if current_user.role in ['staff', 'admin'] %}
+        <a href="/orders/dashboard">&larr; Back to dashboard</a>
+    {% else %}
+        <a href="/orders/my">&larr; Back to my orders</a>
+    {% endif %}
+</p>
+<div class="card padded">
+    <div class="order-head">
+        <h1>Order #{{ order.id }}</h1>
+        <span class="status status-{{ order.status }}">{{ order.status }}</span>
+    </div>
+    <dl class="details">
+        <dt>Placed</dt><dd>{{ order.created_at | dt }}</dd>
+        <dt>Customer</dt><dd>{{ order.customer_name }}{% if order.user %} ({{ order.user.username }}){% else %} (guest){% endif %}</dd>
+        <dt>Type</dt><dd>{{ order.order_type | capitalize }}</dd>
+        {% if order.order_type == 'delivery' %}
+            <dt>Address</dt><dd class="prewrap">{{ order.delivery_address }}</dd>
+        {% endif %}
+        <dt>Instructions</dt><dd class="prewrap">{{ order.delivery_instructions or '—' }}</dd>
+    </dl>
+    {% include "_order_items.html" %}
+
+    {% if current_user.role in ['staff', 'admin'] %}
+        <form method="post" action="/orders/{{ order.id }}/status" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="next" value="/orders/{{ order.id }}">
+            <label>Update status
+                <select name="status">
+                    {% for s in statuses %}
+                        {% if not (order.order_type == 'pickup' and s == 'delivering') %}
+                            <option value="{{ s }}" {% if s == order.status %}selected{% endif %}>{{ s }}</option>
+                        {% endif %}
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit" class="btn btn-small">Save</button>
+        </form>
+    {% endif %}
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/cart.html
+========================================
+{% extends "base.html" %}
+{% block title %}Your Cart{% endblock %}
+{% block content %}
+<h1>Your cart</h1>
+{% if summary.is_empty %}
+    <p class="muted">Your cart is empty.</p>
+    <a class="btn" href="/products">Browse the menu</a>
+{% else %}
+<table class="table">
+    <thead>
+    <tr><th>Product</th><th>Unit price</th><th>Quantity</th><th>Line total</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for line in summary.lines %}
+        <tr>
+            <td><a href="/products/{{ line.product.id }}">{{ line.product.name }}</a></td>
+            <td>{{ line.product.price | eur }}</td>
+            <td>
+                <form method="post" action="/cart/update" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="product_id" value="{{ line.product.id }}">
+                    <input type="number" name="quantity" value="{{ line.quantity }}" min="0" max="99" class="qty-input" aria-label="Quantity">
+                    <button type="submit" class="btn btn-small btn-secondary">Update</button>
+                </form>
+            </td>
+            <td>{{ line.line_total | eur }}</td>
+            <td>
+                <form method="post" action="/cart/remove/{{ line.product.id }}" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-small btn-danger">Remove</button>
+                </form>
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+
+<div class="cart-summary">
+    {% include "_cart_totals.html" %}
+    <div class="actions">
+        <form method="post" action="/cart/clear" class="inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-secondary">Empty cart</button>
+        </form>
+        <a class="btn" href="/cart/checkout">Proceed to checkout</a>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+
+
+========================================
+FILE: ./templates/product_form.html
+========================================
+{% extends "base.html" %}
+{% block title %}{{ 'Edit product' if product else 'New product' }}{% endblock %}
+{% block content %}
+<p><a href="/admin#products">&larr; Back to admin</a></p>
+<div class="narrow-wide card padded">
+    <h1>{{ 'Edit "' ~ product.name ~ '"' if product else 'New product' }}</h1>
+    <form method="post"
+          action="{{ '/products/' ~ product.id ~ '/edit' if product else '/products' }}"
+          enctype="multipart/form-data" class="stacked">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Name
+            <input type="text" name="name" value="{{ form.name or '' }}" required maxlength="100">
+        </label>
+        <label>Type
+            <select name="type" required>
+                <option value="coffee" {% if form.type == 'coffee' %}selected{% endif %}>Coffee</option>
+                <option value="chocolate" {% if form.type == 'chocolate' %}selected{% endif %}>Hot chocolate</option>
+            </select>
+        </label>
+        <label>Price (€)
+            <input type="number" name="price" value="{{ form.price or '' }}" step="0.01" min="0.01" max="1000" required>
+        </label>
+        <label>Description
+            <textarea name="description" rows="4" maxlength="1000">{{ form.description or '' }}</textarea>
+        </label>
+        {% if product %}
+            <div>
+                <span class="muted small">Current image:</span><br>
+                <img class="thumb large" src="{{ url_for('static', path=(product.image_path or ('images/placeholder-' ~ product.type ~ '.svg'))) }}" alt="">
+            </div>
+        {% endif %}
+        <label>{{ 'Replace image' if product else 'Image' }} <small class="muted">(optional; PNG, JPG, GIF or WEBP, max 5 MB)</small>
+            <input type="file" name="image" accept=".png,.jpg,.jpeg,.gif,.webp">
+        </label>
+        <button type="submit" class="btn">{{ 'Save changes' if product else 'Create product' }}</button>
+    </form>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/home.html
+========================================
+{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block content %}
+<section class="hero">
+    <h1>Fresh coffee &amp; hot chocolate</h1>
+    <p>Order ahead for pickup or get it delivered to your door. No account needed.</p>
+    {% if discount_rule and discount_rule.is_active %}
+        <p class="promo">
+            Loyalty members get <strong>{{ '%g' % discount_rule.percentage }}% off</strong>
+            every order over <strong>{{ discount_rule.min_total | eur }}</strong>.
+            {% if not current_user %}<a href="/auth/register">Join for free</a>.{% endif %}
+        </p>
+    {% endif %}
+    <a class="btn" href="/products">Browse the full menu</a>
+</section>
+
+<h2>Coffee</h2>
+{% if coffees %}
+<div class="grid">
+    {% for product in coffees %}{% include "_product_card.html" %}{% endfor %}
+</div>
+{% else %}
+<p class="muted">No coffees on the menu yet.</p>
+{% endif %}
+
+<h2>Hot Chocolate</h2>
+{% if chocolates %}
+<div class="grid">
+    {% for product in chocolates %}{% include "_product_card.html" %}{% endfor %}
+</div>
+{% else %}
+<p class="muted">No hot chocolates on the menu yet.</p>
+{% endif %}
+{% endblock %}
+
+
+========================================
+FILE: ./templates/my_orders.html
+========================================
+{% extends "base.html" %}
+{% block title %}My Orders{% endblock %}
+{% block content %}
+<h1>My orders</h1>
+{% if orders %}
+    {% for order in orders %}
+        <div class="card padded order-card">
+            <div class="order-head">
+                <h3><a href="/orders/{{ order.id }}">Order #{{ order.id }}</a></h3>
+                <span class="status status-{{ order.status }}">{{ order.status }}</span>
+            </div>
+            <p class="muted small">{{ order.created_at | dt }} &middot; {{ order.order_type | capitalize }}</p>
+            {% include "_order_items.html" %}
+        </div>
+    {% endfor %}
+{% else %}
+    <p class="muted">You have not placed any orders yet.</p>
+    <a class="btn" href="/products">Browse the menu</a>
+{% endif %}
+{% endblock %}
+
+
+========================================
+FILE: ./templates/login.html
+========================================
+{% extends "base.html" %}
+{% block title %}Login{% endblock %}
+{% block content %}
+<div class="narrow card padded">
+    <h1>Login</h1>
+    <p class="muted">For loyalty members, staff and administrators. Guests can order without logging in.</p>
+    <form method="post" action="/auth/login" class="stacked">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="next" value="{{ next or '' }}">
+        <label>Username
+            <input type="text" name="username" value="{{ username or '' }}" required maxlength="32" autocomplete="username" autofocus>
+        </label>
+        <label>Password
+            <input type="password" name="password" required maxlength="72" autocomplete="current-password">
+        </label>
+        <button type="submit" class="btn">Login</button>
+    </form>
+    <p>No account? <a href="/auth/register">Join the loyalty programme</a>.</p>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/order_success.html
+========================================
+{% extends "base.html" %}
+{% block title %}Order Confirmed{% endblock %}
+{% block content %}
+<div class="card padded narrow-wide">
+    <h1>&#10004; Payment successful!</h1>
+    <p>Thank you, <strong>{{ order.customer_name }}</strong>. Your order <strong>#{{ order.id }}</strong> has been placed.</p>
+    <p>
+        {% if order.order_type == 'delivery' %}
+            We will deliver it to: <em>{{ order.delivery_address }}</em>
+        {% else %}
+            Please collect it at the counter &ndash; we will call your name.
+        {% endif %}
+    </p>
+    {% if order.delivery_instructions %}
+        <p>Instructions: <em>{{ order.delivery_instructions }}</em></p>
+    {% endif %}
+    {% include "_order_items.html" %}
+    <p class="actions">
+        <a class="btn" href="/products">Order something else</a>
+        {% if current_user %}<a class="btn btn-secondary" href="/orders/my">View my orders</a>{% endif %}
+    </p>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/products.html
+========================================
+{% extends "base.html" %}
+{% block title %}Menu{% endblock %}
+{% block content %}
+<h1>Menu</h1>
+<div class="filters">
+    <a class="pill {% if not selected_type %}active{% endif %}" href="/products">All</a>
+    <a class="pill {% if selected_type == 'coffee' %}active{% endif %}" href="/products?type=coffee">Coffee</a>
+    <a class="pill {% if selected_type == 'chocolate' %}active{% endif %}" href="/products?type=chocolate">Hot Chocolate</a>
+</div>
+
+{% if products %}
+<div class="grid">
+    {% for product in products %}{% include "_product_card.html" %}{% endfor %}
+</div>
+{% else %}
+<p class="muted">No products found.</p>
+{% endif %}
+{% endblock %}
+
+
+========================================
+FILE: ./templates/error.html
+========================================
+{% extends "base.html" %}
+{% block title %}Error {{ status_code }}{% endblock %}
+{% block content %}
+<div class="card padded narrow">
+    <h1>Error {{ status_code }}</h1>
+    <p>{{ message }}</p>
+    <a class="btn" href="/">Back to home</a>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/register.html
+========================================
+{% extends "base.html" %}
+{% block title %}Join Loyalty{% endblock %}
+{% block content %}
+<div class="narrow card padded">
+    <h1>Join the loyalty programme</h1>
+    <p class="muted">Members can view their order history and get a discount on larger orders.</p>
+    <form method="post" action="/auth/register" class="stacked">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Username
+            <input type="text" name="username" value="{{ username or '' }}" required minlength="3" maxlength="32"
+                   pattern="[A-Za-z0-9_.\-]+" title="Letters, numbers, dots, dashes and underscores" autocomplete="username">
+        </label>
+        <label>Password <small class="muted">(8&ndash;72 characters)</small>
+            <input type="password" name="password" required minlength="8" maxlength="72" autocomplete="new-password">
+        </label>
+        <label>Confirm password
+            <input type="password" name="confirm_password" required minlength="8" maxlength="72" autocomplete="new-password">
+        </label>
+        <button type="submit" class="btn">Create account</button>
+    </form>
+    <p>Already a member? <a href="/auth/login">Login</a>.</p>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./templates/_cart_totals.html
+========================================
+{# Expects `summary` in scope. #}
+<table class="totals">
+    <tr><th>Subtotal</th><td>{{ summary.subtotal | eur }}</td></tr>
+    {% if summary.discount > 0 %}
+        <tr class="discount">
+            <th>Loyalty discount ({{ '%g' % summary.discount_rule.percentage }}%)</th>
+            <td>&minus;{{ summary.discount | eur }}</td>
+        </tr>
+    {% endif %}
+    <tr class="grand-total"><th>Total</th><td>{{ summary.total | eur }}</td></tr>
+</table>
+{% if summary.discount_rule and summary.discount_rule.is_active and summary.discount == 0 %}
+    <p class="muted small">
+        {% if current_user and current_user.role == summary.discount_rule.applies_to_role %}
+            Spend over {{ summary.discount_rule.min_total | eur }} to get {{ '%g' % summary.discount_rule.percentage }}% off.
+        {% elif not current_user %}
+            Loyalty members get {{ '%g' % summary.discount_rule.percentage }}% off orders over {{ summary.discount_rule.min_total | eur }}.
+            <a href="/auth/login?next=/cart">Login</a> or <a href="/auth/register">join</a>.
+        {% endif %}
+    </p>
+{% endif %}
+
+
+========================================
+FILE: ./templates/_order_items.html
+========================================
+{# Expects `order` in scope. #}
+<table class="table compact">
+    <thead><tr><th>Item</th><th>Qty</th><th>Unit</th><th>Total</th></tr></thead>
+    <tbody>
+    {% for item in order.items %}
+        <tr>
+            <td>{{ item.product_name }}</td>
+            <td>{{ item.quantity }}</td>
+            <td>{{ item.unit_price | eur }}</td>
+            <td>{{ item.line_total | eur }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+    <tfoot>
+    <tr><th colspan="3">Subtotal</th><td>{{ order.subtotal | eur }}</td></tr>
+    {% if order.discount_applied > 0 %}
+        <tr class="discount"><th colspan="3">Discount</th><td>&minus;{{ order.discount_applied | eur }}</td></tr>
+    {% endif %}
+    <tr class="grand-total"><th colspan="3">Total paid</th><td>{{ order.total_price | eur }}</td></tr>
+    </tfoot>
+</table>
+
+
+========================================
+FILE: ./templates/product_detail.html
+========================================
+{% extends "base.html" %}
+{% block title %}{{ product.name }}{% endblock %}
+{% block content %}
+<p><a href="/products">&larr; Back to menu</a></p>
+<div class="detail">
+    <img class="detail-image"
+         src="{{ url_for('static', path=(product.image_path or ('images/placeholder-' ~ product.type ~ '.svg'))) }}"
+         alt="{{ product.name }}">
+    <div>
+        <h1>{{ product.name }}</h1>
+        <span class="tag tag-{{ product.type }}">{{ product.type }}</span>
+        <p>{{ product.description }}</p>
+        <p class="price big">{{ product.price | eur }}</p>
+        <form method="post" action="/cart/add" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="product_id" value="{{ product.id }}">
+            <input type="hidden" name="next" value="/cart">
+            <label>Quantity
+                <input type="number" name="quantity" value="1" min="1" max="99" class="qty-input">
+            </label>
+            <button type="submit" class="btn">Add to cart</button>
+        </form>
+        {% if current_user and current_user.role == 'admin' %}
+            <p><a href="/products/{{ product.id }}/edit">Edit product</a></p>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+
+========================================
+FILE: ./requirements.txt
+========================================
+fastapi==0.162.4
+starlette==1.9.0
+uvicorn[standard]==0.32.1
+sqlalchemy==2.0.36
+pydantic==2.10.4
+passlib==1.7.4
+# bcrypt is pinned to 4.0.1: newer releases are incompatible with passlib 1.7.4
+bcrypt==4.0.1
+python-multipart==0.0.33
+jinja2==3.1.6
+itsdangerous==2.2.0
+Pillow>=13.0.0,<14.0.0
+
+
+========================================
+FILE: ./database.py
+========================================
+"""Database configuration: SQLAlchemy engine, session factory and declarative base."""
+
+import os
+from collections.abc import Generator
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./coffee_shop.db")
+
+# check_same_thread=False is required because FastAPI may use the same
+# connection from different threads (sync endpoints run in a threadpool).
+_connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(DATABASE_URL, connect_args=_connect_args)
+
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection, connection_record) -> None:
+    """SQLite does not enforce foreign keys unless explicitly enabled per connection."""
+    if DATABASE_URL.startswith("sqlite"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
+class Base(DeclarativeBase):
+    """Base class for all ORM models."""
+
+
+def get_db() -> Generator[Session, None, None]:
+    """FastAPI dependency that yields a database session and always closes it."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+========================================
+FILE: ./full_codebase_dump.txt
+========================================
+
+
+========================================
+FILE: ./README.md
+========================================
+# Bean & Cocoa Coffee Shop (v0 baseline)
+
+A server-rendered coffee shop web application built with **FastAPI**, **SQLAlchemy/SQLite** and **Jinja2**.
+This is the **baseline (v0)** for a Secure Software Development Life Cycle (S-SDLC) project. It is fully
+functional, with browser security headers applied centrally to application, static-file and error responses.
+
+## Architecture
+
+```
+ Web UI (browser: guest / loyalty / staff / admin)
+        │  HTTP requests / HTML responses
+ ───────┼───────────────  front end / server trust boundary
+        ▼
+ FastAPI server (Jinja2 templates, session cookie, static files)
+        │  SQL queries / results (SQLAlchemy)
+        ▼
+ Local SQLite database (coffee_shop.db) + ./static/images for product images
+```
+
+Everything runs on one machine, so the whole setup can be started locally with a single command.
+
+## Features
+
+| Role | What they can do |
+|------|------------------|
+| **Guest** | Browse the menu, add to cart, check out (pickup or delivery) without an account |
+| **Loyalty** | Everything a guest can do, plus a **20% discount when the cart total is over €20**, and their own order history |
+| **Staff** | View active/past orders with items, totals and delivery/pickup instructions; update order status |
+| **Admin** | Everything staff can do, plus add/edit/delete products, upload product images, manage users and roles, change the discount rule |
+
+- The cart is stored in a signed session cookie. Prices and discounts are always recalculated on the server.
+- **Pay Now** simulates payment: it saves the order, clears the cart and shows a confirmation page. No real payment provider is used.
+- Order statuses: `pending → preparing → ready / delivering → completed` (or `cancelled`).
+
+## Project structure
+
+```
+.
+├── main.py              # App setup, lifespan (create tables + seed data), error handlers, home route
+├── database.py          # SQLAlchemy engine, session factory, Base, get_db dependency
+├── models.py            # User, Product, Order, OrderItem, DiscountRule
+├── schemas.py           # Pydantic models for validating all input
+├── auth.py              # Password hashing (passlib/bcrypt), current-user and role dependencies
+├── templating.py        # Jinja2 setup, flash messages, render helper
+├── routers/
+│   ├── auth.py          # /auth/login, /auth/logout, /auth/register
+│   ├── products.py      # /products: menu, product CRUD, image upload
+│   ├── cart.py          # /cart: cart, pricing, checkout ("Pay Now")
+│   ├── orders.py        # /orders: customer history, staff dashboard, status updates
+│   └── admin.py         # /admin: dashboard, user management, discount rule
+├── templates/           # Jinja2 HTML templates
+├── static/
+│   ├── css/style.css
+│   └── images/          # Uploaded product images (and bundled placeholders)
+└── requirements.txt
+```
+
+## Running locally
+
+### Prerequisites
+
+- Python **3.10 or newer** (tested with 3.13)
+- `pip`
+
+### 1. Create and activate a virtual environment
+
+**Windows (PowerShell)**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+If PowerShell blocks the script, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or use
+`.\.venv\Scripts\activate.bat` from `cmd`.
+
+**macOS / Linux**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+### 2. Install dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### 3. Configure environment variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `SECRET_KEY` | random on each start | Signs the session cookie. Set it to keep users logged in across restarts. |
+| `DATABASE_URL` | `sqlite:///./coffee_shop.db` | Database location |
+| `ADMIN_USERNAME` | **required on first start** | Username of the first admin, created if no admin exists (3–32 chars: letters, digits, `_ . -`) |
+| `ADMIN_PASSWORD` | **required on first start** | Password of the first admin (8–72 chars) |
+| `SEED_DEMO_DATA` | `true` | Seed demo products and the demo staff and loyalty accounts |
+| `DEMO_STAFF_USERNAME` | **required while `SEED_DEMO_DATA` is on** | Username of the demo staff account |
+| `DEMO_STAFF_PASSWORD` | **required while `SEED_DEMO_DATA` is on** | Password of the demo staff account (8–72 chars) |
+| `DEMO_LOYALTY_USERNAME` | **required while `SEED_DEMO_DATA` is on** | Username of the demo loyalty account |
+| `DEMO_LOYALTY_PASSWORD` | **required while `SEED_DEMO_DATA` is on** | Password of the demo loyalty account (8–72 chars) |
+
+There are no default accounts or passwords. All usernames and passwords follow the registration rules
+(username 3–32 chars: letters, digits, `_ . -`; password 8–72 chars), and each username must be unique.
+If a required value is missing, invalid, or clashes with another account, the app refuses to start and
+logs the reason, for example:
+
+```
+CRITICAL:coffee_shop:Startup aborted: ADMIN_PASSWORD is not set. Set ADMIN_USERNAME and ADMIN_PASSWORD to create the first admin account (none exists yet), then restart the app.
+CRITICAL:coffee_shop:Startup aborted: DEMO_STAFF_USERNAME and DEMO_STAFF_PASSWORD are not set. Set DEMO_STAFF_USERNAME and DEMO_STAFF_PASSWORD to create the demo staff account, or set SEED_DEMO_DATA=false, then restart the app.
+```
+
+- The `ADMIN_*` variables are only needed until the first admin exists.
+- The `DEMO_*` variables are needed on every start while `SEED_DEMO_DATA` is on. A demo account that
+  already exists is left unchanged, so changing `DEMO_*_PASSWORD` later does not reset its password.
+- To run without demo accounts or products, set `SEED_DEMO_DATA=false`; the `DEMO_*` variables are then ignored.
+
+#### Set them with a `.env` file (recommended)
+
+1. Copy the template. [`.env.example`](.env.example) is committed; your `.env` is git-ignored and must never be committed.
+
+   ```powershell
+   Copy-Item .env.example .env     # PowerShell
+   ```
+   ```bash
+   cp .env.example .env            # Bash
+   ```
+
+2. Open `.env` and replace **every** placeholder value (`SECRET_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, ...)
+   with your own. Do not start the app with the placeholders left in: they are valid values, so they would
+   become the real usernames and passwords. To generate a `SECRET_KEY`:
+
+   ```bash
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+3. If you previously ran the app with the old built-in accounts, delete `coffee_shop.db` so the accounts are
+   recreated from your new values. Existing accounts are never updated from the environment.
+
+The app does not read `.env` by itself. Uvicorn loads it with the `--env-file` option (see step 4), using
+`python-dotenv`, which is installed with `uvicorn[standard]`.
+
+#### Alternative: set them in the current shell
+
+Variables set this way only last for the current terminal session.
+
+```powershell
+$env:ADMIN_USERNAME = "your-admin-name"     # PowerShell; repeat for each variable
+```
+```bash
+export ADMIN_USERNAME="your-admin-name"     # Bash; repeat for each variable
+```
+
+### 4. Start the server
+
+With a `.env` file:
+
+```bash
+uvicorn main:app --reload --env-file .env
+```
+
+With variables already set in the shell:
+
+```bash
+uvicorn main:app --reload
+```
+
+`python main.py` also works, but only with variables set in the shell, because it does not load `.env`.
+
+Open **http://127.0.0.1:8000** in your browser.
+
+On the first start the app creates `coffee_shop.db`, the tables, the loyalty discount rule (20% over €20),
+an admin account and, unless disabled, demo data.
+
+### Demo accounts
+
+| Role | Username | Password |
+|------|----------|----------|
+| Admin | value of `ADMIN_USERNAME` | value of `ADMIN_PASSWORD` |
+| Staff | value of `DEMO_STAFF_USERNAME` | value of `DEMO_STAFF_PASSWORD` |
+| Loyalty | value of `DEMO_LOYALTY_USERNAME` | value of `DEMO_LOYALTY_PASSWORD` |
+
+Set `SEED_DEMO_DATA=false` before using the app anywhere other than your own machine, so the demo staff and loyalty accounts are not created.
+
+### Useful URLs
+
+| URL | Description |
+|-----|-------------|
+| `/` | Home page with the menu |
+| `/products` | Full menu with filter |
+| `/cart` | Shopping cart |
+| `/cart/checkout` | Checkout (pickup/delivery + Pay Now) |
+| `/orders/my` | Order history (logged-in users) |
+| `/orders/dashboard` | Fulfilment dashboard (staff/admin) |
+| `/admin` | Admin dashboard |
+| `/products/api` | Menu as JSON |
+| `/openapi.json` | OpenAPI schema (the CDN-backed `/docs` and `/redoc` UIs are disabled) |
+
+### Resetting the application
+
+Stop the server, delete `coffee_shop.db` (and any uploaded files in `static/images/` except the
+`placeholder-*.svg` files), then start it again.
+
+### Browser security headers
+
+Every HTTP response receives a Content Security Policy (`default-src 'self'`, `script-src 'self'`,
+`style-src 'self'`, `frame-ancestors 'none'` and related restrictions), `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff` and a referrer policy. Static files under `/static/images/`
+instead receive `default-src 'none'; sandbox`, so they cannot execute as active pages if navigated to
+directly. The checkout and admin interactions use same-origin external JavaScript; no inline scripts,
+event handlers or styles are allowed. The CDN-backed interactive API documentation UIs are disabled,
+while the OpenAPI JSON document remains available.
+
+## Known limitations of the v0 baseline
+
+These are left out on purpose and are the starting point for the security phase of the project:
+
+- No CSRF protection on forms
+- No rate limiting or account lockout on login
+- No HSTS; the app is intended to run locally over HTTP, so HSTS is not enabled here
+- The session cookie is not marked `Secure` (the app runs over plain HTTP locally)
+- Uploaded images are checked by file extension and size only, not by content
+- The interactive `/docs` and `/redoc` pages are disabled to avoid allowing CDN scripts or inline scripts in the app's CSP; `/openapi.json` remains available
+- No audit logging
+- Payment is simulated
+
+
+========================================
+FILE: ./static/js/checkout.js
+========================================
+(function () {
+    var radios = document.querySelectorAll('input[name="order_type"]');
+    var box = document.getElementById('delivery-fields');
+    var address = document.getElementById('delivery_address');
+    function update() {
+        var checked = document.querySelector('input[name="order_type"]:checked');
+        var isDelivery = checked && checked.value === 'delivery';
+        box.hidden = !isDelivery;
+        address.required = isDelivery;
+    }
+    radios.forEach(function (radio) { radio.addEventListener('change', update); });
+    update();
+})();
+
+
+========================================
+FILE: ./static/js/admin.js
+========================================
+document.querySelectorAll('form[data-confirm]').forEach(function (form) {
+    form.addEventListener('submit', function (event) {
+        if (!window.confirm(form.dataset.confirm)) {
+            event.preventDefault();
+        }
+    });
+});
+
+
+========================================
+FILE: ./static/css/style.css
+========================================
+:root {
+    --brown: #6f4e37;
+    --brown-dark: #4b3425;
+    --cream: #faf6f1;
+    --text: #2b2118;
+    --muted: #7a6a5d;
+    --border: #e6ddd3;
+    --green: #2e7d32;
+    --red: #c62828;
+    --amber: #b26a00;
+    --blue: #1565c0;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--cream);
+    color: var(--text);
+    line-height: 1.5;
+}
+
+a { color: var(--brown); }
+h1, h2, h3 { margin-top: 0.4em; }
+
+.container { max-width: 1100px; margin: 0 auto; padding: 0 16px; }
+main.container { padding-top: 24px; padding-bottom: 48px; min-height: 70vh; }
+
+/* Header */
+.site-header { background: var(--brown-dark); color: #fff; }
+.header-inner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 12px 16px; }
+.brand { color: #fff; font-weight: 700; font-size: 1.3rem; text-decoration: none; }
+.nav { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+.nav a, .nav .link-button { color: #f3e9df; text-decoration: none; }
+.nav a:hover, .nav .link-button:hover { color: #fff; text-decoration: underline; }
+.nav-user { color: #d9c7b6; font-size: 0.9rem; }
+.badge { background: #e0a96d; color: var(--brown-dark); border-radius: 10px; padding: 0 7px; font-size: 0.8rem; font-weight: 700; }
+.link-button { background: none; border: none; cursor: pointer; font: inherit; padding: 0; }
+
+.site-footer { border-top: 1px solid var(--border); padding: 16px 0; color: var(--muted); font-size: 0.85rem; text-align: center; }
+
+/* Flash messages */
+.flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; border: 1px solid; }
+.flash-success { background: #e8f5e9; border-color: #a5d6a7; color: var(--green); }
+.flash-error { background: #ffebee; border-color: #ef9a9a; color: var(--red); }
+.flash-warning { background: #fff8e1; border-color: #ffe082; color: var(--amber); }
+.flash-info { background: #e3f2fd; border-color: #90caf9; color: var(--blue); }
+.error-list { margin: 0; padding-left: 18px; }
+
+/* Buttons */
+.btn {
+    display: inline-block; background: var(--brown); color: #fff; border: none; border-radius: 6px;
+    padding: 9px 16px; font: inherit; cursor: pointer; text-decoration: none;
+}
+.btn:hover { background: var(--brown-dark); }
+.btn-small { padding: 5px 10px; font-size: 0.9rem; }
+.btn-secondary { background: #fff; color: var(--brown); border: 1px solid var(--brown); }
+.btn-secondary:hover { background: #f3ebe3; }
+.btn-danger { background: var(--red); }
+.btn-danger:hover { background: #8e1c1c; }
+.btn-pay { background: var(--green); width: 100%; font-size: 1.1rem; padding: 12px; }
+.btn-pay:hover { background: #1b5e20; }
+
+/* Cards & layout */
+.card { background: #fff; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 18px; }
+.padded { padding: 18px 20px; }
+.narrow { max-width: 440px; margin: 0 auto; }
+.narrow-wide { max-width: 720px; margin: 0 auto; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 18px; margin-bottom: 28px; }
+.two-col { display: grid; grid-template-columns: 3fr 2fr; gap: 20px; align-items: start; }
+@media (max-width: 760px) { .two-col { grid-template-columns: 1fr; } }
+
+.hero { background: linear-gradient(135deg, #6f4e37, #a47551); color: #fff; padding: 28px; border-radius: 12px; margin-bottom: 28px; }
+.hero .btn { background: #fff; color: var(--brown-dark); }
+.promo { background: rgba(255,255,255,0.15); padding: 8px 12px; border-radius: 6px; display: inline-block; }
+.promo a { color: #fff; }
+
+/* Products */
+.product-card { display: flex; flex-direction: column; overflow: hidden; margin-bottom: 0; }
+.product-image { width: 100%; height: 160px; object-fit: cover; display: block; background: #efe6dc; }
+.card-body { padding: 12px 14px; display: flex; flex-direction: column; flex: 1; }
+.card-body h3 { margin: 0 0 4px; font-size: 1.1rem; }
+.card-body h3 a { text-decoration: none; color: var(--text); }
+.card-body p { flex: 1; font-size: 0.9rem; }
+.card-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.price { color: var(--brown-dark); }
+.price.big { font-size: 1.6rem; font-weight: 700; }
+.tag { display: inline-block; font-size: 0.75rem; padding: 1px 8px; border-radius: 10px; background: #eee; text-transform: uppercase; letter-spacing: 0.03em; }
+.tag-coffee { background: #efe0d1; color: var(--brown-dark); }
+.tag-chocolate { background: #e9d7e6; color: #5d2f55; }
+.detail { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.detail-image { width: 100%; border-radius: 10px; background: #efe6dc; }
+@media (max-width: 760px) { .detail { grid-template-columns: 1fr; } }
+.thumb { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; background: #efe6dc; }
+.thumb.large { width: 140px; height: 140px; }
+
+.filters { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+.pill { padding: 5px 14px; border-radius: 16px; border: 1px solid var(--brown); text-decoration: none; }
+.pill.active { background: var(--brown); color: #fff; }
+
+/* Forms */
+form.inline { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.inline-form { display: flex; align-items: flex-end; gap: 12px; margin-top: 12px; }
+.inline-form.wrap { flex-wrap: wrap; }
+.inline-form label { display: flex; flex-direction: column; font-size: 0.9rem; }
+.stacked { display: flex; flex-direction: column; gap: 14px; }
+.stacked label { display: flex; flex-direction: column; gap: 4px; font-weight: 500; }
+input[type=text], input[type=password], input[type=number], textarea, select {
+    font: inherit; padding: 8px 10px; border: 1px solid #cdbfb2; border-radius: 6px; background: #fff;
+}
+textarea { resize: vertical; }
+.qty-input { width: 64px; }
+fieldset { border: 1px solid var(--border); border-radius: 6px; padding: 10px 14px; }
+label.radio, label.checkbox { flex-direction: row !important; align-items: center; gap: 8px; font-weight: normal; }
+.payment-box { border-top: 1px dashed var(--border); padding-top: 12px; }
+
+/* Tables */
+.table { width: 100%; border-collapse: collapse; background: #fff; margin-bottom: 16px; }
+.table th, .table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.table.compact th, .table.compact td { padding: 4px 8px; }
+.table tfoot th { text-align: right; font-weight: 500; }
+.totals { margin-left: auto; min-width: 260px; }
+.totals th { text-align: left; font-weight: 500; padding: 4px 12px 4px 0; }
+.totals td { text-align: right; }
+.discount td, .discount th { color: var(--green); }
+.grand-total th, .grand-total td { font-weight: 700; font-size: 1.1rem; }
+.cart-summary { display: flex; flex-direction: column; align-items: flex-end; gap: 12px; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.summary-list { list-style: none; padding: 0; margin: 0 0 12px; }
+.summary-list li { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px dotted var(--border); }
+
+/* Orders */
+.order-board { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+.order-board .card { margin-bottom: 0; }
+.order-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.order-head h1, .order-head h3 { margin: 0; }
+.order-total { margin: 6px 0; }
+.status { text-transform: uppercase; font-size: 0.75rem; font-weight: 700; padding: 3px 9px; border-radius: 10px; background: #eee; }
+.status-pending { background: #fff3e0; color: var(--amber); }
+.status-preparing { background: #e3f2fd; color: var(--blue); }
+.status-ready { background: #f3e5f5; color: #6a1b9a; }
+.status-delivering { background: #e0f7fa; color: #00695c; }
+.status-completed { background: #e8f5e9; color: var(--green); }
+.status-cancelled { background: #ffebee; color: var(--red); }
+.details { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; }
+.details dt { font-weight: 600; }
+.details dd { margin: 0; }
+.prewrap { white-space: pre-wrap; }
+
+/* Admin */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.stat { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; margin-bottom: 0; }
+.stat-value { font-size: 1.6rem; font-weight: 700; }
+.section-head { display: flex; justify-content: space-between; align-items: center; }
+.nowrap { white-space: nowrap; }
+
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+
+
+========================================
+FILE: ./routers/orders.py
+========================================
+"""Order history (customers) and fulfilment dashboard (staff/admin)."""
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload
+
+from auth import require_login, require_roles
+from database import get_db
+from models import (
+    ACTIVE_ORDER_STATUSES,
+    ORDER_STATUS_VALUES,
+    PAST_ORDER_STATUSES,
+    Order,
+    User,
+    UserRole,
+)
+from schemas import IdPath, OrderStatusUpdate, format_validation_errors
+from templating import flash, render, safe_redirect_target
+
+router = APIRouter(prefix="/orders", tags=["orders"])
+
+require_staff = require_roles(UserRole.STAFF.value, UserRole.ADMIN.value)
+
+
+@router.get("/my")
+def my_orders(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_login),
+):
+    orders = db.scalars(
+        select(Order)
+        .options(selectinload(Order.items))
+        .where(Order.user_id == user.id)
+        .order_by(Order.created_at.desc())
+    ).all()
+    return render(request, "my_orders.html", {"orders": orders})
+
+
+@router.get("/dashboard")
+def fulfilment_dashboard(
+    request: Request,
+    view: Literal["active", "past", "all"] = "active",
+    db: Session = Depends(get_db),
+    _: User = Depends(require_staff),
+):
+    query = select(Order).options(selectinload(Order.items), selectinload(Order.user))
+    if view == "active":
+        # Oldest first so baristas work through the queue in order.
+        query = query.where(Order.status.in_(ACTIVE_ORDER_STATUSES)).order_by(Order.created_at.asc())
+    elif view == "past":
+        query = query.where(Order.status.in_(PAST_ORDER_STATUSES)).order_by(Order.created_at.desc())
+    else:
+        query = query.order_by(Order.created_at.desc())
+    orders = db.scalars(query).all()
+    return render(
+        request,
+        "staff_dashboard.html",
+        {"orders": orders, "view": view, "statuses": ORDER_STATUS_VALUES},
+    )
+
+
+@router.get("/{order_id}")
+def order_detail(
+    request: Request,
+    order_id: IdPath,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_login),
+):
+    order = db.scalar(
+        select(Order).options(selectinload(Order.items), selectinload(Order.user)).where(Order.id == order_id)
+    )
+    # Customers may only see their own orders; return 404 to avoid revealing other orders.
+    if order is None or (not user.is_staff_or_admin and order.user_id != user.id):
+        raise HTTPException(status_code=404, detail="Order not found")
+    return render(request, "order_detail.html", {"order": order, "statuses": ORDER_STATUS_VALUES})
+
+
+@router.post("/{order_id}/status")
+def update_order_status(
+    request: Request,
+    order_id: IdPath,
+    status: str = Form(""),
+    next: str = Form("/orders/dashboard"),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_staff),
+):
+    redirect_to = safe_redirect_target(next, "/orders/dashboard")
+    try:
+        data = OrderStatusUpdate(status=status)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse(redirect_to, status_code=303)
+
+    order = db.get(Order, order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if order.order_type == "pickup" and data.status == "delivering":
+        flash(request, "Pickup orders cannot be set to 'delivering'.", "error")
+        return RedirectResponse(redirect_to, status_code=303)
+
+    order.status = data.status
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        flash(request, "Could not update the order status.", "error")
+        return RedirectResponse(redirect_to, status_code=303)
+
+    flash(request, f"Order #{order.id} is now '{order.status}'.", "success")
+    return RedirectResponse(redirect_to, status_code=303)
+
+
+========================================
+FILE: ./routers/__init__.py
+========================================
+
+
+========================================
+FILE: ./routers/products.py
+========================================
+"""Product catalogue (public) and product management (admin) routes."""
+
+import uuid
+import warnings
+from io import BytesIO
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import RedirectResponse
+from PIL import Image, UnidentifiedImageError
+from pydantic import ValidationError
+from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from auth import get_current_user, require_roles
+from database import get_db
+from models import OrderItem, Product, User, UserRole
+from schemas import IdPath, ProductCreate, ProductOut, ProductUpdate, format_validation_errors
+from templating import IMAGES_DIR, flash, render
+
+router = APIRouter(prefix="/products", tags=["products"])
+
+require_admin = require_roles(UserRole.ADMIN.value)
+
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+EXTENSION_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".gif": "GIF",
+    ".webp": "WEBP",
+}
+FORMAT_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "GIF": ".gif", "WEBP": ".webp"}
+MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+class ImageUploadError(ValueError):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _has_file(upload: Optional[UploadFile]) -> bool:
+    return upload is not None and bool(upload.filename)
+
+
+async def save_product_image(upload: UploadFile) -> str:
+    """Save an uploaded image to ./static/images and return its path relative to /static."""
+    try:
+        content = await upload.read(MAX_IMAGE_SIZE_BYTES + 1)
+    finally:
+        await upload.close()
+    if not content:
+        raise ImageUploadError("The uploaded image is empty.")
+    if len(content) > MAX_IMAGE_SIZE_BYTES:
+        raise ImageUploadError("The image is too large (maximum 5 MB).", status_code=413)
+
+    supplied_name = (upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    if supplied_name.count(".") != 1 or supplied_name.startswith("."):
+        raise ImageUploadError("Use a filename with exactly one allowed image extension.", status_code=415)
+    extension = Path(supplied_name).suffix.lower()
+    if extension not in ALLOWED_IMAGE_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_IMAGE_EXTENSIONS))
+        raise ImageUploadError(f"Unsupported image type. Allowed extensions: {allowed}", status_code=415)
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(content)) as probe:
+                detected_format = probe.format
+                probe.verify()
+
+            if detected_format not in FORMAT_EXTENSIONS:
+                raise ImageUploadError("The uploaded file is not a supported image.", status_code=415)
+            if EXTENSION_FORMATS[extension] != detected_format:
+                raise ImageUploadError("The file extension does not match its image content.", status_code=415)
+
+            with Image.open(BytesIO(content)) as image:
+                image.load()
+                mode = "RGB" if detected_format == "JPEG" else "RGBA"
+                clean_image = Image.frombytes(mode, image.size, image.convert(mode).tobytes())
+                output = BytesIO()
+                clean_image.save(output, format=detected_format)
+                content = output.getvalue()
+    except ImageUploadError:
+        raise
+    except (
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise ImageUploadError("The uploaded file is not a valid supported image.", status_code=415) from exc
+
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"{uuid.uuid4().hex}{FORMAT_EXTENSIONS[detected_format]}"
+    (IMAGES_DIR / filename).write_bytes(content)
+    return f"images/{filename}"
+
+
+def delete_product_image(image_path: Optional[str]) -> None:
+    """Delete a previously uploaded image file (never the bundled placeholders)."""
+    if not image_path or not image_path.startswith("images/"):
+        return
+    filename = Path(image_path).name
+    if filename.startswith("placeholder"):
+        return
+    try:
+        (IMAGES_DIR / filename).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def get_product_or_404(db: Session, product_id: int) -> Product:
+    product = db.get(Product, product_id)
+    if product is None:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return product
+
+
+# --------------------------------------------------------------------------- #
+# Public catalogue
+# --------------------------------------------------------------------------- #
+@router.get("")
+def list_products(
+    request: Request,
+    type: Optional[str] = None,
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    query = select(Product).order_by(Product.type, Product.name)
+    selected_type = type if type in ("coffee", "chocolate") else None
+    if selected_type:
+        query = query.where(Product.type == selected_type)
+    products = db.scalars(query).all()
+    return render(request, "products.html", {"products": products, "selected_type": selected_type})
+
+
+@router.get("/api", response_model=list[ProductOut])
+def list_products_json(db: Session = Depends(get_db)):
+    """JSON listing of the menu."""
+    return db.scalars(select(Product).order_by(Product.id)).all()
+
+
+# --------------------------------------------------------------------------- #
+# Admin: create
+# (declared before /{product_id} so "new" is not parsed as an id)
+# --------------------------------------------------------------------------- #
+@router.get("/new")
+def new_product_page(request: Request, _: User = Depends(require_admin)):
+    return render(request, "product_form.html", {"product": None, "form": {}})
+
+
+@router.post("")
+async def create_product(
+    request: Request,
+    name: str = Form(""),
+    type: str = Form(""),
+    price: str = Form(""),
+    description: str = Form(""),
+    image: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    form_values = {"name": name, "type": type, "price": price, "description": description}
+    try:
+        data = ProductCreate(**form_values)
+    except ValidationError as exc:
+        return render(
+            request,
+            "product_form.html",
+            {"product": None, "form": form_values, "errors": format_validation_errors(exc)},
+            status_code=400,
+        )
+
+    image_path: Optional[str] = None
+    if _has_file(image):
+        try:
+            image_path = await save_product_image(image)
+        except ImageUploadError as exc:
+            return render(
+                request,
+                "product_form.html",
+                {"product": None, "form": form_values, "errors": [str(exc)]},
+                status_code=exc.status_code,
+            )
+
+    product = Product(**data.model_dump(), image_path=image_path)
+    db.add(product)
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        delete_product_image(image_path)
+        flash(request, "Could not save the product. Please try again.", "error")
+        return RedirectResponse("/products/new", status_code=303)
+
+    flash(request, f"Product '{product.name}' created.", "success")
+    return RedirectResponse("/admin", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Public: detail
+# --------------------------------------------------------------------------- #
+@router.get("/{product_id}")
+def product_detail(
+    request: Request,
+    product_id: IdPath,
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    product = get_product_or_404(db, product_id)
+    return render(request, "product_detail.html", {"product": product})
+
+
+# --------------------------------------------------------------------------- #
+# Admin: update / image upload / delete
+# --------------------------------------------------------------------------- #
+@router.get("/{product_id}/edit")
+def edit_product_page(
+    request: Request,
+    product_id: IdPath,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    product = get_product_or_404(db, product_id)
+    form_values = {
+        "name": product.name,
+        "type": product.type,
+        "price": f"{product.price:.2f}",
+        "description": product.description,
+    }
+    return render(request, "product_form.html", {"product": product, "form": form_values})
+
+
+@router.post("/{product_id}/edit")
+async def update_product(
+    request: Request,
+    product_id: IdPath,
+    name: str = Form(""),
+    type: str = Form(""),
+    price: str = Form(""),
+    description: str = Form(""),
+    image: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    product = get_product_or_404(db, product_id)
+    form_values = {"name": name, "type": type, "price": price, "description": description}
+    try:
+        data = ProductUpdate(**form_values)
+    except ValidationError as exc:
+        return render(
+            request,
+            "product_form.html",
+            {"product": product, "form": form_values, "errors": format_validation_errors(exc)},
+            status_code=400,
+        )
+
+    old_image = product.image_path
+    new_image: Optional[str] = None
+    if _has_file(image):
+        try:
+            new_image = await save_product_image(image)
+        except ImageUploadError as exc:
+            return render(
+                request,
+                "product_form.html",
+                {"product": product, "form": form_values, "errors": [str(exc)]},
+                status_code=exc.status_code,
+            )
+
+    for field, value in data.model_dump().items():
+        setattr(product, field, value)
+    if new_image:
+        product.image_path = new_image
+
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        delete_product_image(new_image)
+        flash(request, "Could not update the product. Please try again.", "error")
+        return RedirectResponse(f"/products/{product_id}/edit", status_code=303)
+
+    if new_image:
+        delete_product_image(old_image)
+    flash(request, f"Product '{product.name}' updated.", "success")
+    return RedirectResponse("/admin", status_code=303)
+
+
+@router.post("/{product_id}/image")
+async def upload_product_image(
+    request: Request,
+    product_id: IdPath,
+    image: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    product = get_product_or_404(db, product_id)
+    if not _has_file(image):
+        flash(request, "Please choose an image to upload.", "error")
+        return RedirectResponse("/admin", status_code=303)
+    try:
+        new_image = await save_product_image(image)
+    except ImageUploadError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    old_image = product.image_path
+    product.image_path = new_image
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        delete_product_image(new_image)
+        flash(request, "Could not save the image. Please try again.", "error")
+        return RedirectResponse("/admin", status_code=303)
+
+    delete_product_image(old_image)
+    flash(request, f"Image updated for '{product.name}'.", "success")
+    return RedirectResponse("/admin", status_code=303)
+
+
+@router.post("/{product_id}/delete")
+def delete_product(
+    request: Request,
+    product_id: IdPath,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    product = get_product_or_404(db, product_id)
+    image_path = product.image_path
+    name = product.name
+
+    # Detach historic order lines (they keep their name/price snapshot).
+    db.execute(update(OrderItem).where(OrderItem.product_id == product_id).values(product_id=None))
+    db.delete(product)
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        flash(request, "Could not delete the product.", "error")
+        return RedirectResponse("/admin", status_code=303)
+
+    delete_product_image(image_path)
+
+    # Remove it from this admin's own cart if present.
+    cart = dict(request.session.get("cart", {}))
+    if cart.pop(str(product_id), None) is not None:
+        request.session["cart"] = cart
+
+    flash(request, f"Product '{name}' deleted.", "success")
+    return RedirectResponse("/admin", status_code=303)
+
+
+========================================
+FILE: ./routers/auth.py
+========================================
+"""Login, logout and registration routes."""
+
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Form, Request
+from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from auth import authenticate_user, get_current_user, hash_password, login_user, logout_user
+from database import get_db
+from models import User, UserRole
+from schemas import LoginForm, RegisterForm, format_validation_errors
+from templating import flash, render, safe_redirect_target
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def _landing_page_for(user: User) -> str:
+    if user.role == UserRole.ADMIN.value:
+        return "/admin"
+    if user.role == UserRole.STAFF.value:
+        return "/orders/dashboard"
+    return "/"
+
+
+@router.get("/login")
+def login_page(
+    request: Request,
+    next: Optional[str] = None,
+    user: Optional[User] = Depends(get_current_user),
+):
+    if user is not None:
+        return RedirectResponse(_landing_page_for(user), status_code=303)
+    return render(request, "login.html", {"next": safe_redirect_target(next, "")})
+
+
+@router.post("/login")
+def login(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+    next: str = Form(""),
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    try:
+        form = LoginForm(username=username, password=password)
+    except ValidationError:
+        return render(
+            request,
+            "login.html",
+            {"errors": ["Please enter your username and password."], "username": username, "next": next},
+            status_code=400,
+        )
+
+    user = authenticate_user(db, form.username, form.password)
+    if user is None:
+        return render(
+            request,
+            "login.html",
+            {"errors": ["Invalid username or password."], "username": form.username, "next": next},
+            status_code=401,
+        )
+
+    login_user(request, user)
+    flash(request, f"Welcome back, {user.username}!", "success")
+    target = safe_redirect_target(next, _landing_page_for(user))
+    return RedirectResponse(target, status_code=303)
+
+
+@router.post("/logout")
+def logout(request: Request):
+    logout_user(request)
+    flash(request, "You have been logged out.", "info")
+    return RedirectResponse("/", status_code=303)
+
+
+@router.get("/register")
+def register_page(request: Request, user: Optional[User] = Depends(get_current_user)):
+    if user is not None:
+        return RedirectResponse("/", status_code=303)
+    return render(request, "register.html")
+
+
+@router.post("/register")
+def register(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+    confirm_password: str = Form(""),
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    try:
+        form = RegisterForm(username=username, password=password, confirm_password=confirm_password)
+    except ValidationError as exc:
+        return render(
+            request,
+            "register.html",
+            {"errors": format_validation_errors(exc), "username": username},
+            status_code=400,
+        )
+
+    if db.scalar(select(User.id).where(User.username == form.username)) is not None:
+        return render(
+            request,
+            "register.html",
+            {"errors": ["That username is already taken."], "username": form.username},
+            status_code=409,
+        )
+
+    # Public registration always creates loyalty members.
+    user = User(
+        username=form.username,
+        password_hash=hash_password(form.password),
+        role=UserRole.LOYALTY.value,
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return render(
+            request,
+            "register.html",
+            {"errors": ["That username is already taken."], "username": form.username},
+            status_code=409,
+        )
+    db.refresh(user)
+
+    login_user(request, user)
+    flash(request, "Account created! You are now a loyalty member.", "success")
+    return RedirectResponse("/", status_code=303)
+
+
+========================================
+FILE: ./routers/admin.py
+========================================
+"""Admin dashboard: user management and global discount rules.
+
+Product management routes live in routers/products.py.
+"""
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from auth import hash_password, require_roles
+from database import get_db
+from models import ACTIVE_ORDER_STATUSES, ROLE_VALUES, DiscountRule, Order, Product, User, UserRole
+from routers.cart import LOYALTY_DISCOUNT_RULE_ID
+from schemas import AdminUserCreate, DiscountRuleUpdate, IdPath, UserRoleUpdate, format_validation_errors
+from templating import flash, render
+
+router = APIRouter(prefix="/admin", tags=["admin"])
+
+require_admin = require_roles(UserRole.ADMIN.value)
+
+
+def _count_admins(db: Session) -> int:
+    return db.scalar(select(func.count(User.id)).where(User.role == UserRole.ADMIN.value)) or 0
+
+
+@router.get("")
+def admin_dashboard(
+    request: Request,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    products = db.scalars(select(Product).order_by(Product.type, Product.name)).all()
+    users = db.scalars(select(User).order_by(User.role, User.username)).all()
+    discount_rule = db.get(DiscountRule, LOYALTY_DISCOUNT_RULE_ID)
+    stats = {
+        "total_orders": db.scalar(select(func.count(Order.id))) or 0,
+        "active_orders": db.scalar(select(func.count(Order.id)).where(Order.status.in_(ACTIVE_ORDER_STATUSES))) or 0,
+        "revenue": db.scalar(select(func.coalesce(func.sum(Order.total_price), 0)).where(Order.status != "cancelled"))
+        or 0,
+    }
+    return render(
+        request,
+        "admin_dashboard.html",
+        {
+            "products": products,
+            "users": users,
+            "discount_rule": discount_rule,
+            "roles": ROLE_VALUES,
+            "stats": stats,
+        },
+    )
+
+
+@router.post("/users")
+def create_user(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+    role: str = Form(""),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    try:
+        data = AdminUserCreate(username=username, password=password, role=role)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    user = User(username=data.username, password_hash=hash_password(data.password), role=data.role)
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        flash(request, f"Username '{data.username}' is already taken.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    flash(request, f"User '{user.username}' created with role '{user.role}'.", "success")
+    return RedirectResponse("/admin#users", status_code=303)
+
+
+@router.post("/users/{user_id}/role")
+def change_user_role(
+    request: Request,
+    user_id: IdPath,
+    role: str = Form(""),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    try:
+        data = UserRoleUpdate(role=role)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if user.id == admin.id and data.role != UserRole.ADMIN.value:
+        flash(request, "You cannot remove your own admin role.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+    if user.role == UserRole.ADMIN.value and data.role != UserRole.ADMIN.value and _count_admins(db) <= 1:
+        flash(request, "At least one admin account must remain.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    user.role = data.role
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        flash(request, "Could not update the user's role.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    flash(request, f"'{user.username}' is now '{user.role}'.", "success")
+    return RedirectResponse("/admin#users", status_code=303)
+
+
+@router.post("/users/{user_id}/delete")
+def delete_user(
+    request: Request,
+    user_id: IdPath,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.id == admin.id:
+        flash(request, "You cannot delete your own account.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    username = user.username
+    db.delete(user)  # orders keep existing; user_id is set to NULL
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        flash(request, "Could not delete the user.", "error")
+        return RedirectResponse("/admin#users", status_code=303)
+
+    flash(request, f"User '{username}' deleted.", "success")
+    return RedirectResponse("/admin#users", status_code=303)
+
+
+@router.post("/discount")
+def update_discount_rule(
+    request: Request,
+    percentage: str = Form(""),
+    min_total: str = Form(""),
+    is_active: bool = Form(False),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    try:
+        data = DiscountRuleUpdate(percentage=percentage, min_total=min_total, is_active=is_active)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse("/admin#discount", status_code=303)
+
+    rule = db.get(DiscountRule, LOYALTY_DISCOUNT_RULE_ID)
+    if rule is None:
+        rule = DiscountRule(
+            id=LOYALTY_DISCOUNT_RULE_ID,
+            name="Loyalty discount",
+            applies_to_role=UserRole.LOYALTY.value,
+            percentage=data.percentage,
+            min_total=data.min_total,
+            is_active=data.is_active,
+        )
+        db.add(rule)
+    else:
+        rule.percentage = data.percentage
+        rule.min_total = data.min_total
+        rule.is_active = data.is_active
+
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        flash(request, "Could not update the discount rule.", "error")
+        return RedirectResponse("/admin#discount", status_code=303)
+
+    state = "enabled" if rule.is_active else "disabled"
+    flash(
+        request,
+        f"Loyalty discount {state}: {rule.percentage:g}% off orders over €{rule.min_total:.2f}.",
+        "success",
+    )
+    return RedirectResponse("/admin#discount", status_code=303)
+
+
+========================================
+FILE: ./routers/cart.py
+========================================
+"""Shopping cart, pricing and checkout routes.
+
+The cart lives in the signed session cookie as {"<product_id>": quantity}.
+Prices are ALWAYS re-read from the database; the client never supplies prices.
+"""
+
+from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Form, Request
+from fastapi.responses import RedirectResponse
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload
+
+from auth import get_current_user
+from database import get_db
+from models import DiscountRule, Order, OrderItem, OrderStatus, Product, User
+from schemas import CartItemAdd, CartItemUpdate, CheckoutForm, IdPath, format_validation_errors
+from templating import flash, render, safe_redirect_target
+
+router = APIRouter(prefix="/cart", tags=["cart"])
+
+CENT = Decimal("0.01")
+MAX_QUANTITY_PER_ITEM = 99
+LOYALTY_DISCOUNT_RULE_ID = 1
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _dec(value: float) -> Decimal:
+    return Decimal(str(value))
+
+
+# --------------------------------------------------------------------------- #
+# Session cart helpers
+# --------------------------------------------------------------------------- #
+def get_cart(request: Request) -> dict[str, int]:
+    raw = request.session.get("cart", {})
+    if not isinstance(raw, dict):
+        return {}
+    cart: dict[str, int] = {}
+    for key, qty in raw.items():
+        try:
+            pid, q = int(key), int(qty)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and q > 0:
+            cart[str(pid)] = min(q, MAX_QUANTITY_PER_ITEM)
+    return cart
+
+
+def save_cart(request: Request, cart: dict[str, int]) -> None:
+    if cart:
+        request.session["cart"] = cart
+    else:
+        request.session.pop("cart", None)
+
+
+# --------------------------------------------------------------------------- #
+# Pricing
+# --------------------------------------------------------------------------- #
+@dataclass
+class CartLine:
+    product: Product
+    quantity: int
+    line_total: Decimal
+
+
+@dataclass
+class CartSummary:
+    lines: list[CartLine] = field(default_factory=list)
+    subtotal: Decimal = Decimal("0.00")
+    discount: Decimal = Decimal("0.00")
+    total: Decimal = Decimal("0.00")
+    discount_rule: Optional[DiscountRule] = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.lines
+
+
+def get_loyalty_discount_rule(db: Session) -> Optional[DiscountRule]:
+    return db.get(DiscountRule, LOYALTY_DISCOUNT_RULE_ID)
+
+
+def compute_discount(subtotal: Decimal, user: Optional[User], rule: Optional[DiscountRule]) -> Decimal:
+    """Loyalty members get rule.percentage off when the subtotal exceeds rule.min_total."""
+    if rule is None or not rule.is_active or user is None:
+        return Decimal("0.00")
+    if user.role != rule.applies_to_role:
+        return Decimal("0.00")
+    if subtotal <= _dec(rule.min_total):
+        return Decimal("0.00")
+    return _money(subtotal * _dec(rule.percentage) / Decimal(100))
+
+
+def build_cart_summary(request: Request, db: Session, user: Optional[User]) -> CartSummary:
+    cart = get_cart(request)
+    summary = CartSummary()
+    if not cart:
+        save_cart(request, cart)
+        return summary
+
+    ids = [int(pid) for pid in cart]
+    products = {p.id: p for p in db.scalars(select(Product).where(Product.id.in_(ids))).all()}
+
+    # Drop items whose product no longer exists.
+    cleaned = {pid: q for pid, q in cart.items() if int(pid) in products}
+    if cleaned != cart:
+        flash(request, "Some items were removed from your cart because they are no longer available.", "warning")
+    save_cart(request, cleaned)
+
+    for pid, qty in cleaned.items():
+        product = products[int(pid)]
+        line_total = _money(_dec(product.price) * qty)
+        summary.lines.append(CartLine(product=product, quantity=qty, line_total=line_total))
+        summary.subtotal += line_total
+
+    summary.subtotal = _money(summary.subtotal)
+    rule = get_loyalty_discount_rule(db)
+    summary.discount_rule = rule
+    summary.discount = compute_discount(summary.subtotal, user, rule)
+    summary.total = _money(summary.subtotal - summary.discount)
+    return summary
+
+
+# --------------------------------------------------------------------------- #
+# Cart routes
+# --------------------------------------------------------------------------- #
+@router.get("")
+def view_cart(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user),
+):
+    summary = build_cart_summary(request, db, user)
+    return render(request, "cart.html", {"summary": summary})
+
+
+@router.post("/add")
+def add_to_cart(
+    request: Request,
+    product_id: str = Form(""),
+    quantity: str = Form("1"),
+    next: str = Form("/cart"),
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    redirect_to = safe_redirect_target(next, "/cart")
+    try:
+        item = CartItemAdd(product_id=product_id, quantity=quantity)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse(redirect_to, status_code=303)
+
+    product = db.get(Product, item.product_id)
+    if product is None:
+        flash(request, "That product does not exist.", "error")
+        return RedirectResponse(redirect_to, status_code=303)
+
+    cart = get_cart(request)
+    key = str(product.id)
+    new_qty = cart.get(key, 0) + item.quantity
+    if new_qty > MAX_QUANTITY_PER_ITEM:
+        new_qty = MAX_QUANTITY_PER_ITEM
+        flash(request, f"Maximum quantity per item is {MAX_QUANTITY_PER_ITEM}.", "warning")
+    cart[key] = new_qty
+    save_cart(request, cart)
+    flash(request, f"Added {item.quantity} x {product.name} to your cart.", "success")
+    return RedirectResponse(redirect_to, status_code=303)
+
+
+@router.post("/update")
+def update_cart_item(
+    request: Request,
+    product_id: str = Form(""),
+    quantity: str = Form(""),
+):
+    try:
+        item = CartItemUpdate(product_id=product_id, quantity=quantity)
+    except ValidationError as exc:
+        flash(request, "; ".join(format_validation_errors(exc)), "error")
+        return RedirectResponse("/cart", status_code=303)
+
+    cart = get_cart(request)
+    key = str(item.product_id)
+    if key not in cart:
+        flash(request, "That item is not in your cart.", "error")
+    elif item.quantity == 0:
+        cart.pop(key)
+        flash(request, "Item removed from cart.", "info")
+    else:
+        cart[key] = item.quantity
+        flash(request, "Cart updated.", "success")
+    save_cart(request, cart)
+    return RedirectResponse("/cart", status_code=303)
+
+
+@router.post("/remove/{product_id}")
+def remove_cart_item(request: Request, product_id: IdPath):
+    cart = get_cart(request)
+    if cart.pop(str(product_id), None) is not None:
+        flash(request, "Item removed from cart.", "info")
+    save_cart(request, cart)
+    return RedirectResponse("/cart", status_code=303)
+
+
+@router.post("/clear")
+def clear_cart(request: Request):
+    save_cart(request, {})
+    flash(request, "Your cart has been emptied.", "info")
+    return RedirectResponse("/cart", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Checkout
+# --------------------------------------------------------------------------- #
+@router.get("/checkout")
+def checkout_page(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user),
+):
+    summary = build_cart_summary(request, db, user)
+    if summary.is_empty:
+        flash(request, "Your cart is empty.", "warning")
+        return RedirectResponse("/cart", status_code=303)
+    form = {"customer_name": user.username if user else "", "order_type": "pickup"}
+    return render(request, "checkout.html", {"summary": summary, "form": form})
+
+
+@router.post("/checkout")
+def pay_now(
+    request: Request,
+    customer_name: str = Form(""),
+    order_type: str = Form(""),
+    delivery_address: str = Form(""),
+    delivery_instructions: str = Form(""),
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user),
+):
+    """'Pay Now': validate the checkout form, create the order and clear the cart.
+
+    No real payment provider is integrated; payment is simulated as successful.
+    """
+    summary = build_cart_summary(request, db, user)
+    if summary.is_empty:
+        flash(request, "Your cart is empty.", "warning")
+        return RedirectResponse("/cart", status_code=303)
+
+    form_values = {
+        "customer_name": customer_name,
+        "order_type": order_type,
+        "delivery_address": delivery_address,
+        "delivery_instructions": delivery_instructions,
+    }
+    try:
+        checkout = CheckoutForm(**form_values)
+    except ValidationError as exc:
+        return render(
+            request,
+            "checkout.html",
+            {"summary": summary, "form": form_values, "errors": format_validation_errors(exc)},
+            status_code=400,
+        )
+
+    order = Order(
+        user_id=user.id if user else None,
+        customer_name=checkout.customer_name,
+        subtotal=float(summary.subtotal),
+        discount_applied=float(summary.discount),
+        total_price=float(summary.total),
+        status=OrderStatus.PENDING.value,
+        order_type=checkout.order_type,
+        delivery_address=checkout.delivery_address,
+        delivery_instructions=checkout.delivery_instructions,
+    )
+    for line in summary.lines:
+        order.items.append(
+            OrderItem(
+                product_id=line.product.id,
+                product_name=line.product.name,
+                quantity=line.quantity,
+                unit_price=line.product.price,
+            )
+        )
+
+    db.add(order)
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        return render(
+            request,
+            "checkout.html",
+            {
+                "summary": summary,
+                "form": form_values,
+                "errors": ["We could not process your order. Please try again."],
+            },
+            status_code=500,
+        )
+
+    save_cart(request, {})
+    request.session["last_order_id"] = order.id
+    return RedirectResponse("/cart/success", status_code=303)
+
+
+@router.get("/success")
+def order_success(
+    request: Request,
+    db: Session = Depends(get_db),
+    _: Optional[User] = Depends(get_current_user),
+):
+    order_id = request.session.get("last_order_id")
+    order = None
+    if order_id is not None:
+        order = db.scalar(select(Order).options(selectinload(Order.items)).where(Order.id == order_id))
+    if order is None:
+        return RedirectResponse("/", status_code=303)
+    return render(request, "order_success.html", {"order": order})

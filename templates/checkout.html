@@ -4,6 +4,7 @@
 <h1>Checkout</h1>
 <div class="two-col">
     <form method="post" action="/cart/checkout" class="stacked card padded" id="checkout-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <h2>Your details</h2>
         <label>Name for the order

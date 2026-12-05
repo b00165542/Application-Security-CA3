@@ -2,7 +2,6 @@
 
 import logging
 import os
-import secrets
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import urlencode
@@ -20,6 +19,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import JSONResponse
 
 import models  # noqa: F401  (registers models on Base.metadata)
+from config import ConfigurationError, load_secret_key, reject_placeholder
 from auth import NotAuthenticatedError, PermissionDeniedError, get_current_user, hash_password
 from csrf import verify_csrf_token
 from database import Base, SessionLocal, engine, get_db
@@ -33,9 +33,13 @@ from templating import IMAGES_DIR, STATIC_DIR, flash, render
 logger = logging.getLogger("coffee_shop")
 logging.basicConfig(level=logging.INFO)
 
-SECRET_KEY = os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    SECRET_KEY = secrets.token_urlsafe(32)
+# A placeholder or weak SECRET_KEY (under 128 bits) stops startup (ASVS 11.2.3).
+try:
+    SECRET_KEY, _secret_from_env = load_secret_key()
+except ConfigurationError as exc:
+    logger.critical("Startup aborted: %s", exc)
+    raise
+if not _secret_from_env:
     logger.warning("SECRET_KEY not set - using a random key; sessions will reset on restart.")
 
 SEED_DEMO_DATA = os.getenv("SEED_DEMO_DATA", "true").lower() in ("1", "true", "yes")
@@ -54,10 +58,6 @@ DEMO_PRODUCTS = [
     ("Dark Hot Chocolate", "chocolate", 4.00, "70% dark chocolate for a deep, intense flavour."),
     ("White Hot Chocolate", "chocolate", 4.20, "Sweet white chocolate topped with whipped cream."),
 ]
-
-
-class ConfigurationError(RuntimeError):
-    """Raised at startup when required configuration is missing or invalid."""
 
 
 # Seeded accounts: env var prefix, role, and the hint shown when the variables are missing.
@@ -82,6 +82,9 @@ def _credentials_from_env(prefix: str, reason: str) -> UserCreate:
             f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set. "
             f"Set {user_var} and {pass_var} {reason}, then restart the app."
         )
+    # Values copied unchanged from .env.example pass the registration rules, so check them explicitly.
+    reject_placeholder(user_var, username)
+    reject_placeholder(pass_var, password)
 
     try:
         return UserCreate(username=username, password=password)
